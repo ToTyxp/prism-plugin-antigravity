@@ -4,6 +4,8 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("fs");
 const path = require("path");
+const { EventEmitter } = require("events");
+const { createTranscriptWatcher } = require("../src/transcript_watcher");
 const {
   stripUserRequestEnvelope, parseTranscriptFile, buildTurnsFromSteps, checkTranscriptVisibility, mapAcpReplayToTurns,
 } = require("../src/history_mapper");
@@ -176,4 +178,202 @@ test("ACP replay joins message chunks and projects thoughts, calls and results a
   ]);
   assert.deepEqual(progress.Steps.slice(2).map((s) => s.CallID), ["acp-call", "acp-call"]);
   assert.deepEqual(mapAcpReplayToTurns(updates, { sessionId: "s" }), turns);
+});
+
+function watcherFor(t, { file, fullPath }) {
+  const watcher = createTranscriptWatcher({
+    getTranscriptPath: () => file, getTranscriptFullPath: () => fullPath, pollIntervalMs: 10,
+  });
+  t.after(() => watcher.close());
+  return watcher;
+}
+
+function eventFields(event) {
+  return [event.stream_id, event.type, event.source, event.operation, event.revision, event.turn.turn_id];
+}
+
+test("the initial page ends before post-watermark replacements and appends", { timeout: 3000 }, async (t) => {
+  const paths = fixture(t);
+  const watcher = watcherFor(t, paths);
+  const finalLine = jsonl(planner(5, "finished"));
+  const initial = jsonl(user(0, "outside the page"), planner(1, "old"), user(2, "older"), planner(3, "ok"),
+    user(4, "latest"), planner(5, "writing", "RUNNING"));
+  fs.writeFileSync(paths.file, initial + finalLine.slice(0, 12));
+  const stream = watcher.createHistoryStream({ sessionId: "s", streamId: "page", limit: 2, live: true });
+  const latest = (await stream.next()).value;
+  assert.deepEqual(eventFields(latest), ["page", "turn", "initial", "append", 1, "turn-4"]);
+  assert.equal(latest.turn.messages.length, 2);
+  fs.appendFileSync(paths.file, finalLine.slice(12) + jsonl(user(6, "arrived during the page")));
+  watcher.notifyLiveUpdate("s");
+
+  const older = (await stream.next()).value;
+  assert.deepEqual(eventFields(older), ["page", "turn", "initial", "append", 1, "turn-2"]);
+  assert.deepEqual((await stream.next()).value, { stream_id: "page", type: "page_end" });
+  const replacement = (await stream.next()).value;
+  assert.deepEqual(eventFields(replacement), ["page", "turn", "live", "replace", 2, "turn-4"]);
+  assert.deepEqual(replacement.turn.messages.map((m) => m.Type), ["text", "progress", "text"]);
+  assert.equal(replacement.turn.messages[2].Content, "finished");
+  assert.deepEqual(eventFields((await stream.next()).value), ["page", "turn", "live", "append", 1, "turn-6"]);
+
+  watcher.notifyLiveUpdate("s");
+  const pending = stream.next();
+  await new Promise(setImmediate);
+  fs.appendFileSync(paths.file, jsonl(planner(5, "corrected")));
+  watcher.notifyLiveUpdate("s");
+  assert.deepEqual(eventFields((await pending).value), ["page", "turn", "live", "replace", 3, "turn-4"]);
+  await stream.return();
+});
+
+test("non-live pages clamp the window, emit newest first and finish with end", async (t) => {
+  const paths = fixture(t);
+  const watcher = watcherFor(t, paths);
+  fs.writeFileSync(paths.file, jsonl(...Array.from({ length: 23 }, (_, i) => user(i, String(i)))));
+  const fallbackReplay = t.mock.fn();
+  for (const [limit, size] of [[undefined, 5], [0, 1], [50, 20]]) {
+    const events = [];
+    for await (const event of watcher.createHistoryStream({ sessionId: "s", streamId: "history", limit, fallbackReplay })) {
+      events.push(event);
+    }
+    assert.deepEqual(events.pop(), { stream_id: "history", type: "end" });
+    assert.deepEqual(events.map(eventFields), Array.from({ length: size }, (_, i) =>
+      ["history", "turn", "initial", "append", 1, `turn-${22 - i}`]));
+  }
+  for (const contents of ["", JSON.stringify(user(99, "unterminated"))]) {
+    fs.writeFileSync(paths.file, contents);
+    const stream = watcher.createHistoryStream({ sessionId: "s", streamId: "empty", fallbackReplay });
+    assert.deepEqual((await stream.next()).value, { stream_id: "empty", type: "end" });
+    assert.equal((await stream.next()).done, true);
+  }
+  assert.equal(fallbackReplay.mock.callCount(), 0);
+});
+
+test("live nudges update a running turn without a filesystem change", { timeout: 3000 }, async (t) => {
+  const paths = fixture(t);
+  const watcher = watcherFor(t, paths);
+  fs.writeFileSync(paths.file, jsonl(user(0, "request"), planner(1, "answer on disk")));
+  let activeRun = { status: "active", currentVisibleText: "checking" };
+  const stream = watcher.createHistoryStream({ sessionId: "s", streamId: "memory", live: true, getActiveRun: () => activeRun });
+  const initial = (await stream.next()).value;
+  assert.equal(initial.turn.messages.length, 2);
+  assert.equal(initial.turn.messages[1].Content, "checking");
+  assert.equal((await stream.next()).value.type, "page_end");
+  activeRun = { status: "waiting_approval", currentVisibleText: "permission needed" };
+  watcher.notifyLiveUpdate("s");
+  const waiting = (await stream.next()).value;
+  assert.deepEqual(eventFields(waiting), ["memory", "turn", "live", "replace", 2, "turn-0"]);
+  assert.equal(waiting.turn.messages[1].Content, "permission needed");
+  activeRun = null;
+  const pending = stream.next();
+  watcher.notifyLiveUpdate("s");
+  const done = (await pending).value;
+  assert.deepEqual(eventFields(done), ["memory", "turn", "live", "replace", 3, "turn-0"]);
+  assert.equal(done.turn.messages.length, 3);
+  assert.equal(done.turn.messages[2].Content, "answer on disk");
+  await stream.return();
+});
+
+test("replay is initial-only when the transcript appears during an asynchronous fallback", { timeout: 3000 }, async (t) => {
+  const paths = fixture(t);
+  const watcher = watcherFor(t, paths);
+  const loading = Promise.withResolvers();
+  const replay = Promise.withResolvers();
+  const fallbackReplay = t.mock.fn(() => { loading.resolve(); return replay.promise; });
+  const stream = watcher.createHistoryStream({ sessionId: "s", streamId: "fallback", live: true, fallbackReplay });
+  const pending = stream.next();
+  await loading.promise;
+  fs.writeFileSync(paths.file, jsonl(user(8, "on disk")));
+  watcher.notifyLiveUpdate("s");
+  replay.resolve([chunk("user_message_chunk", "from ACP"), chunk("agent_message_chunk", "historical answer")]);
+  const historical = (await pending).value;
+  assert.deepEqual(eventFields(historical), ["fallback", "turn", "initial", "append", 1, "turn-0"]);
+  assert.equal(historical.turn.messages[2].Status, "completed");
+  assert.equal((await stream.next()).value.type, "page_end");
+  assert.deepEqual(eventFields((await stream.next()).value), ["fallback", "turn", "live", "append", 1, "turn-8"]);
+
+  fs.unlinkSync(paths.file);
+  watcher.notifyLiveUpdate("s");
+  const next = stream.next();
+  await new Promise(setImmediate);
+  await stream.return();
+  assert.equal((await next).done, true);
+  assert.equal(fallbackReplay.mock.callCount(), 1);
+});
+
+test("stat polling observes late directories, full-file hydration and transcript rotation", { timeout: 3000 }, async (t) => {
+  const { dir } = fixture(t);
+  const parent = path.join(dir, "late");
+  const file = path.join(parent, "transcript.jsonl");
+  const fullPath = path.join(parent, "transcript_full.jsonl");
+  t.mock.method(fs, "watch", () => { throw new Error("watch unavailable"); });
+  const watcher = watcherFor(t, { file, fullPath });
+  const stream = watcher.createHistoryStream({ sessionId: "s", streamId: "poll", live: true });
+  assert.equal((await stream.next()).value.type, "page_end");
+  const pending = stream.next();
+  await new Promise(setImmediate);
+  fs.mkdirSync(parent);
+  fs.writeFileSync(file, jsonl({ ...user(1, "short"), truncated_fields: ["content"] }));
+  assert.deepEqual(eventFields((await pending).value), ["poll", "turn", "live", "append", 1, "turn-1"]);
+  fs.writeFileSync(fullPath, jsonl(user(1, "full request")));
+  const hydrated = (await stream.next()).value;
+  assert.deepEqual(eventFields(hydrated), ["poll", "turn", "live", "replace", 2, "turn-1"]);
+  assert.equal(hydrated.turn.messages[0].Content, "full request");
+  const rotated = path.join(parent, "replacement");
+  fs.writeFileSync(rotated, jsonl(user(1, "new version")));
+  fs.renameSync(rotated, file);
+  assert.deepEqual(eventFields((await stream.next()).value), ["poll", "turn", "live", "replace", 3, "turn-1"]);
+  await stream.return();
+});
+
+test("subscriptions share handles and abort releases the last reference while paused at a yield", async (t) => {
+  const paths = fixture(t);
+  const watch = t.mock.method(fs, "watch", () => {
+    const handle = new EventEmitter();
+    handle.close = t.mock.fn(() => handle.emit("close"));
+    return handle;
+  });
+  const timers = t.mock.method(globalThis, "setInterval");
+  const clear = t.mock.method(globalThis, "clearInterval");
+  const watcher = watcherFor(t, paths);
+  const listener = t.mock.fn();
+  const one = watcher.watchSession("s", listener);
+  const two = watcher.watchSession("s", listener);
+  watcher.notifyLiveUpdate("s");
+  assert.equal(listener.mock.callCount(), 2);
+  one();
+  one();
+  watcher.notifyLiveUpdate("s");
+  assert.equal(listener.mock.callCount(), 3);
+  const controller = new AbortController();
+  const stream = watcher.createHistoryStream({ sessionId: "s", streamId: "abort", live: true, signal: controller.signal });
+  assert.equal((await stream.next()).value.type, "page_end");
+  two();
+  assert.equal(watch.mock.callCount(), 1);
+  assert.equal(timers.mock.callCount(), 1);
+  const handle = watch.mock.calls[0].result;
+  assert.equal(handle.close.mock.callCount(), 0);
+  controller.abort();
+  assert.equal(handle.close.mock.callCount(), 1);
+  assert.deepEqual(clear.mock.calls.map((call) => call.arguments[0]), [timers.mock.calls[0].result]);
+  assert.equal((await stream.next()).done, true);
+  watcher.close();
+  assert.equal(handle.close.mock.callCount(), 1);
+});
+
+test("abort and watcher close settle pending reads, including an unresolved replay", { timeout: 3000 }, async (t) => {
+  const watcher = watcherFor(t, fixture(t));
+  const controller = new AbortController();
+  const stream = watcher.createHistoryStream({ sessionId: "s", streamId: "waiting", live: true, signal: controller.signal });
+  assert.equal((await stream.next()).value.type, "page_end");
+  const waiting = stream.next();
+  await new Promise(setImmediate);
+  controller.abort();
+  assert.equal((await waiting).done, true);
+
+  const started = Promise.withResolvers();
+  const fallbackReplay = () => { started.resolve(); return new Promise(() => {}); };
+  const history = watcher.createHistoryStream({ sessionId: "other", streamId: "unresolved", fallbackReplay });
+  const reading = history.next();
+  await started.promise;
+  watcher.close();
+  assert.equal((await reading).done, true);
 });
