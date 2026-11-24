@@ -1,0 +1,342 @@
+"use strict";
+
+const assert = require("node:assert/strict");
+const { spawnSync } = require("node:child_process");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const test = require("node:test");
+const { createAntigravityAdapter } = require("../src/adapter");
+
+const root = path.resolve(__dirname, "..");
+const timeoutMs = 15000;
+
+// Separate executable, reached exclusively through the real agy ACP transport.
+function mockAgy() {
+  const assert = require("node:assert/strict");
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const { createInterface } = require("node:readline");
+  const dir = process.env.PRISM_ANTIGRAVITY_DEFAULT_CWD;
+  const log = path.join(dir, "acp.jsonl");
+  const disk = () => fs.readFileSync(log, "utf8").trim().split("\n").filter(Boolean).map(JSON.parse);
+  const record = (entry) => fs.appendFileSync(log, JSON.stringify(entry) + "\n");
+  const pending = new Map();
+  const loadedSessions = new Set();
+  const write = (frame) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...frame }) + "\n");
+  const reply = (id, result) => write({ id, result });
+  function chunk(sessionId, sessionUpdate, text) {
+    write({ method: "session/update", params: { sessionId, update: { sessionUpdate, content: { type: "text", text } } } });
+  }
+  assert.deepEqual(process.argv.slice(2), [
+    "acp", "--stdio", "--gemini-dir", process.env.PRISM_ANTIGRAVITY_GEMINI_DIR, "--app-data-dir", "antigravity",
+  ]);
+  createInterface({ input: process.stdin }).on("line", (line) => {
+    const { id, method, params, result } = JSON.parse(line);
+    if (!method) {
+      const turn = pending.get(id);
+      assert.ok(turn, "unexpected or duplicate permission reply");
+      pending.delete(id);
+      record({ outcome: result.outcome });
+      if (turn.cancelled) {
+        assert.deepEqual(result.outcome, { outcome: "cancelled" });
+        reply(turn.id, { stopReason: "cancelled" });
+      } else {
+        assert.deepEqual(result.outcome, { outcome: "selected", optionId: "allow" });
+        chunk(turn.sid, "agent_message_chunk", "done");
+        reply(turn.id, { stopReason: "end_turn" });
+      }
+      return;
+    }
+    record({ method, sid: params.sessionId, cwd: params.cwd });
+    const sid = params.sessionId;
+    switch (method) {
+      case "initialize":
+        return reply(id, { protocolVersion: 1, agentInfo: { name: "mock-agy", version: "1.2.3" },
+          agentCapabilities: { loadSession: true } });
+      case "session/list": {
+        if (Array.from(pending.values()).some((turn) => turn.disconnect)) return process.exit(17);
+        if (fs.existsSync(path.join(dir, "list-error"))) return write({ id, error: { code: -32000, message: "list failed" } });
+        const sessions = [
+          { sessionId: "desktop", title: "private desktop title", cwd: dir, updatedAt: "2026-02-01T10:00:00Z" },
+          { sessionId: "other" },
+        ];
+        for (const row of disk()) {
+          if (row.created) sessions.push({ sessionId: row.created, cwd: row.cwd });
+        }
+        return reply(id, { sessions });
+      }
+      case "session/new": {
+        const sessionId = "created-" + disk().filter((entry) => entry.created).length;
+        loadedSessions.add(sessionId);
+        record({ created: sessionId, cwd: params.cwd });
+        return reply(id, { sessionId });
+      }
+      case "session/load":
+        loadedSessions.add(sid);
+        chunk(sid, "user_message_chunk", "private replay question");
+        chunk(sid, "agent_message_chunk", "replayed answer");
+        return reply(id, {});
+      case "session/prompt": {
+        assert.ok(loadedSessions.has(sid), "session must be created or loaded by this ACP process");
+        const [{ text }] = params.prompt;
+        if (text === "RPC failure") return write({ id, error: { code: -32001, message: "prompt failed" } });
+        if (!text.startsWith("approval")) return reply(id, { stopReason: "end_turn" });
+        chunk(sid, "agent_message_chunk", "preview ");
+        const permissionId = "permission-" + id;
+        pending.set(permissionId, { id, sid, disconnect: text === "approval then disconnect" });
+        return write({ id: permissionId, method: "session/request_permission", params: {
+          sessionId: sid, toolCall: { toolCallId: "tool", title: "Inspect file" },
+          options: [{ optionId: "allow", name: "Allow once", kind: "allow_once" }],
+        } });
+      }
+      case "session/cancel": {
+        const turn = Array.from(pending.values()).find((item) => item.sid === sid);
+        if (turn) turn.cancelled = true;
+        return;
+      }
+      default:
+        throw new Error("unexpected ACP method " + method);
+    }
+  });
+}
+
+function userStep(step_index, content) {
+  return { type: "USER_INPUT", step_index, content };
+}
+
+function planner(step_index, content, status = "DONE") {
+  return { type: "PLANNER_RESPONSE", step_index, content, status };
+}
+
+function fixture(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-bridge-"));
+  const gemini = path.join(dir, "profile");
+  const bin = path.join(dir, "agy");
+  const transcript = path.join(gemini, "antigravity", "brain", "desktop", ".system_generated", "logs", "transcript.jsonl");
+  const append = (...steps) => fs.appendFileSync(transcript, steps.map((step) => JSON.stringify(step) + "\n").join(""));
+  fs.mkdirSync(path.dirname(transcript), { recursive: true });
+  append(userStep(0, "private desktop question"), planner(1, "first answer"), userStep(2, "latest"), planner(3, "writing", "RUNNING"));
+  fs.writeFileSync(bin, "#!/usr/bin/env node\n(" + mockAgy.toString() + ")();\n", { mode: 0o700 });
+  const log = path.join(dir, "acp.jsonl");
+  fs.writeFileSync(log, "");
+  const env = {
+    ...process.env, PRISM_PLUGIN_PROTOCOL_VERSION: "4", PRISM_ANTIGRAVITY_BIN: bin,
+    PRISM_ANTIGRAVITY_GEMINI_DIR: gemini, PRISM_ANTIGRAVITY_APP_DATA_DIR: "antigravity",
+    PRISM_ANTIGRAVITY_DEFAULT_CWD: dir, PRISM_ANTIGRAVITY_STATE_DIR: path.join(dir, "state"),
+    PRISM_ANTIGRAVITY_SKIP_PERMISSIONS: "0", PRISM_ANTIGRAVITY_SANDBOX: "0",
+    PRISM_ANTIGRAVITY_VISIBILITY_TIMEOUT_MS: "100", PRISM_ANTIGRAVITY_REQUEST_TIMEOUT_MS: "10000",
+  };
+  const cleanup = [];
+  t.after(async () => {
+    try {
+      for (const close of cleanup) await close();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+  return {
+    env, dir, bin, append, cleanup,
+    audit: () => fs.readFileSync(log, "utf8").trim().split("\n").filter(Boolean).map(JSON.parse),
+  };
+}
+
+// The stdio suite uses the same ACP executable and transcript fixture.
+module.exports = { fixture, planner, root, timeoutMs, userStep };
+
+if (require.main === module) {
+  test("SDK methods work unbound, read only live approvals and release subscriptions on abort or close", { timeout: timeoutMs * 2 }, async (t) => {
+    const f = fixture(t);
+    const adapter = createAntigravityAdapter({ env: f.env, childEnv: f.env });
+    f.cleanup.push(adapter.close);
+    const { resolveApproval, readStatus } = adapter;
+    assert.equal(adapter.id(), "antigravity");
+    assert.equal(adapter.subscribePlugin, undefined);
+    const session = await adapter.attachSession({ NativeThreadID: "desktop", PrismConversationID: "conversation" });
+    const other = { NativeSessionID: "other" };
+    const controller = new AbortController();
+    const otherStream = adapter.subscribe(other, controller.signal);
+    assert.equal((await otherStream.next()).value.Payload.detail_snapshot.approval, null);
+    const nextOther = otherStream.next();
+    const receipt = await adapter.send(session, { PrismMessageID: "direct", Text: "approval unbound" });
+    await adapter.listSessions(); // ACP processes this after issuing its permission request.
+    const detail = adapter.readDetail(session);
+    assert.equal(detail.conversation_id, "conversation");
+    assert.equal(detail.primary_action, "approval");
+    assert.equal(readStatus.call(undefined, session, receipt.NativeMessageID).approval_blocked, true);
+    await resolveApproval.call(undefined, { ApprovalRequestID: detail.approval.approval_request_id, ActionID: "allow" });
+    const done = await adapter.waitForRun(session, "");
+    assert.equal(done.Status, "completed");
+    assert.equal(done.Summary, "preview done");
+    assert.equal(readStatus.call(undefined, session, "").status, "completed");
+    assert.equal(adapter.readDetail(session).approval, null);
+    controller.abort();
+    assert.deepEqual(await nextOther, { done: true });
+    const stream = adapter.subscribe(session);
+    assert.equal((await stream.next()).value.Type, "desktop.state.changed");
+    const pending = stream.next();
+    await adapter.close();
+    assert.deepEqual(await pending, { done: true });
+  });
+
+  test("drafts expire after two minutes and rejected draft starts can be retried", async (t) => {
+    const f = fixture(t);
+    const adapter = createAntigravityAdapter({ env: f.env, childEnv: f.env });
+    f.cleanup.push(adapter.close);
+    let clock = Date.now();
+    t.mock.method(Date, "now", () => clock);
+    const req = { DraftID: "expires" };
+    adapter.openDraft(req);
+    clock += 120000;
+    assert.equal(adapter.controlDraft(req).DraftID, req.DraftID);
+    clock++;
+    assert.throws(() => adapter.controlDraft(req), /draft_stale/);
+    adapter.openDraft(req);
+    await assert.rejects(adapter.startDraftWithMessage(req), /PrismMessageID/);
+    assert.equal(adapter.controlDraft(req).DraftID, req.DraftID);
+  });
+
+  test("probe CLI returns sanitized counts and makes only read-only ACP requests", (t) => {
+    const f = fixture(t);
+    for (const mode of [[], ["--history"], ["--no-history"]]) {
+      const result = spawnSync(process.execPath, ["scripts/probe.mjs", ...mode], { cwd: root, env: f.env, encoding: "utf8", timeout: timeoutMs });
+      assert.equal(result.status, 0, result.stderr);
+      const summary = JSON.parse(result.stdout);
+      assert.equal(summary.session_count, 2);
+      assert.equal(summary.available && summary.verified, true);
+      assert.equal(summary.history_turn_count, mode.includes("--no-history") ? undefined : 2);
+      assert.ok(!result.stdout.includes(f.dir));
+      assert.doesNotMatch(result.stdout, /private|first answer|mock-agy/);
+    }
+    assert.deepEqual(f.audit().map((row) => row.method), Array(3).fill(["initialize", "session/list"]).flat());
+    assert.equal(fs.existsSync(f.env.PRISM_ANTIGRAVITY_STATE_DIR), false);
+  });
+
+  test("manifest validator checks nested rules, unknown fields, scalar types and every capability", async () => {
+    const { parseManifest, validateManifest } = await import("../scripts/validate-manifest.mjs");
+    const source = fs.readFileSync(path.join(root, "pluginbridge-plugin.yaml"), "utf8");
+    const valid = spawnSync(process.execPath, ["scripts/validate-manifest.mjs"], { cwd: root, encoding: "utf8" });
+    assert.equal(valid.status, 0, valid.stderr);
+    for (const [before, after, field] of [
+      ["schema_version: 1", 'schema_version: "1"', "schema_version"],
+      ['plugin_protocol_version: "4"', "plugin_protocol_version: 4", "plugin_protocol_version"],
+      ["id: antigravity", "id: ANTIGRAVITY", "id"],
+      ["version: 0.1.0", "version: latest", "version"],
+      ["min_hub_version: 0.1.0", "min_hub_version: 0", "min_hub_version"],
+      ["transport: process", "", "transport"],
+      ["runtime_modes: [acp]", "runtime_modes: [acp, acp]", "runtime_modes"],
+      ["acp: {}", "acp: {unknown: true}", "runtime_controls"],
+      ["pin: unsupported", "pin: arbitrary", "runtime_operations"],
+      ['node: ">=22.0.0 <23.0.0"', "unexpected: true", "runtime_dependencies"],
+      ['"--max-old-space-size=320"', "false", "command"],
+    ]) {
+      assert.throws(() => validateManifest(parseManifest(source.replace(before, after))), new RegExp(field));
+    }
+    for (const flag of Object.keys(parseManifest(source).capabilities)) {
+      const copy = parseManifest(source);
+      copy.capabilities[flag] = !copy.capabilities[flag];
+      assert.throws(() => validateManifest(copy), new RegExp(flag));
+      delete copy.capabilities[flag];
+      assert.throws(() => validateManifest(copy), new RegExp(flag));
+    }
+    assert.throws(() => validateManifest(parseManifest(source + "typo: true\n")), /typo/);
+    assert.throws(() => validateManifest(parseManifest(source + "  unexpected_capability: true\n")), /unexpected_capability/);
+    assert.throws(() => parseManifest(source + "id: other\n"), /duplicate key/);
+    const flow = parseManifest("command: ['a,b', \"two # still quoted\", unquoted] # comment\n");
+    assert.deepEqual(flow.command, ["a,b", "two # still quoted", "unquoted"]);
+  });
+
+  test("d98a759 accepts the seven required fields and the published optional runtime settings", async () => {
+    const { parseManifest, validateManifest } = await import("../scripts/validate-manifest.mjs");
+    const manifest = parseManifest(fs.readFileSync(path.join(root, "pluginbridge-plugin.yaml"), "utf8"));
+    const required = ["id", "display_name", "version", "integration_mode", "transport", "command", "capabilities"];
+    const minimal = Object.fromEntries(required.map((key) => [key, manifest[key]]));
+    validateManifest(minimal);
+    for (const key of required) {
+      const copy = { ...minimal };
+      delete copy[key];
+      assert.throws(() => validateManifest(copy), new RegExp("manifest\\." + key + ": required"));
+    }
+
+    const mode = "m".repeat(128);
+    const text = "x".repeat(4096);
+    const icon = "https://icons.example/".padEnd(1024, "a");
+    validateManifest({
+      ...minimal,
+      schema_version: 1, plugin_protocol_version: "4", display_name: "🧭".repeat(256), description: text,
+      version: "01.02.003-rc.1", min_hub_version: "1.2.3+build.42", icon_url: icon, icon_svg_url: icon,
+      transport: "stdio", command: [text], socket_path: text, endpoint: text, mode, default_runtime_mode: mode,
+      runtime_modes: ["acp", mode], managed_terminal_modes: [mode], managed_launch: true,
+      runtime_controls: { acp: {}, [mode]: { model: "interactive", reasoning: "stable", permission: "interactive" } },
+      runtime_operations: { acp: { pin: "menu" }, [mode]: { rename: "direct", pin: "menu", archive: "unsupported", delete: "direct" } },
+      runtime_dependencies: { node: ">=22".padEnd(128, " ") },
+    });
+    validateManifest({
+      ...minimal, description: "", endpoint: "", socket_path: "", runtime_modes: [], managed_terminal_modes: [],
+      runtime_dependencies: {}, runtime_controls: {}, runtime_operations: { acp: {} },
+    });
+    const namedModes = parseManifest([
+      'runtime_modes: ["Desktop / ACP"]',
+      "runtime_controls:",
+      '  Desktop / ACP: {"model":"stable"}',
+      "runtime_operations:",
+      "  'Desktop / ACP': {pin: menu}",
+    ].join("\n"));
+    validateManifest({ ...minimal, ...namedModes });
+    assert.equal(namedModes.runtime_controls["Desktop / ACP"].model, "stable");
+    assert.equal(namedModes.runtime_operations["Desktop / ACP"].pin, "menu");
+    // These inputs pass the official schema and reach the Antigravity-specific probe check.
+    assert.throws(() => validateManifest({ ...minimal, id: "a".repeat(128) }), /manifest\.id: expected "antigravity"/);
+    assert.throws(() => validateManifest({ ...minimal, integration_mode: "desktop-automation" }), /manifest\.integration_mode: expected "protocol-native"/);
+  });
+
+  test("d98a759 rejects out-of-range strings, malformed URLs, invalid enums and extra nested properties", async () => {
+    const { parseManifest, validateManifest } = await import("../scripts/validate-manifest.mjs");
+    const manifest = parseManifest(fs.readFileSync(path.join(root, "pluginbridge-plugin.yaml"), "utf8"));
+    function rejects(key, value) {
+      assert.throws(() => validateManifest({ ...manifest, [key]: value }), new RegExp("manifest\\." + key + "\\b"));
+    }
+    assert.throws(() => validateManifest({ ...manifest, id: "a".repeat(129) }), /manifest\.id: must match/);
+    rejects("display_name", "");
+    rejects("display_name", "🧭".repeat(257));
+    for (const key of ["version", "min_hub_version"]) rejects(key, "1.2.3-rc+build");
+    for (const key of ["description", "socket_path", "endpoint"]) rejects(key, "x".repeat(4097));
+    for (const key of ["icon_url", "icon_svg_url"]) {
+      for (const url of ["http://icons.example", "https://user@icons.example", "https://icons.example/a b",
+        "https://icons.example/".padEnd(1025, "a")]) rejects(key, url);
+    }
+    for (const key of ["mode", "default_runtime_mode"]) {
+      rejects(key, "");
+      rejects(key, "a".repeat(129));
+    }
+    for (const key of ["runtime_modes", "managed_terminal_modes"]) {
+      for (const value of [["a", "a"], [""], ["a".repeat(129)], [1], "acp"]) rejects(key, value);
+    }
+    for (const value of [[], [""], ["x".repeat(4097)]]) rejects("command", value);
+    rejects("transport", "http");
+    rejects("integration_mode", "native");
+    rejects("managed_launch", "true");
+    rejects("runtime_controls", { cli: { model: "direct" } });
+    rejects("runtime_controls", { cli: [] });
+    rejects("runtime_operations", { cli: { edit: "menu" } });
+    rejects("runtime_operations", { cli: null });
+    for (const value of ["", "x".repeat(129), 22]) rejects("runtime_dependencies", { node: value });
+    rejects("capabilities", { ...manifest.capabilities, can_open_draft: "true" });
+  });
+
+  test("validator CLI enforces a supplied conformance schema and reports the failing field", (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-manifest-"));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    for (const file of ["scripts/validate-manifest.mjs", "src/contracts.js", "pluginbridge-plugin.yaml"]) {
+      const dest = path.join(dir, file);
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      fs.copyFileSync(path.join(root, file), dest);
+    }
+    fs.mkdirSync(path.join(dir, "conformance"));
+    const schema = { properties: { description: { maxLength: 5 } } };
+    fs.writeFileSync(path.join(dir, "conformance", "manifest.schema.json"), JSON.stringify(schema));
+    const result = spawnSync(process.execPath, ["scripts/validate-manifest.mjs"], { cwd: dir, encoding: "utf8" });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /manifest\.description/);
+  });
+}
