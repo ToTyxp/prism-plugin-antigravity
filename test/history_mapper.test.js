@@ -486,6 +486,8 @@ test("transcript handoff keeps ordered replay identities for repeated prompts an
     chunk("agent_message_chunk", "first answer"), chunk("user_message_chunk", "same prompt"),
     chunk("agent_message_chunk", "replayed answer"),
   ], { sessionId: "s" });
+  // A pre-projected fallback can already carry a revision and serialize its fields in a different order.
+  replay[0] = { revision: 1, messages: replay[0].messages, ...replay[0] };
   const stream = watcher.createHistoryStream({
     sessionId: "s", streamId: "handoff", live: true, fallbackReplay: () => replay,
   });

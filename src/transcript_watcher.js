@@ -58,8 +58,9 @@ function watchFiles(files, interval, notify) {
   };
 }
 
-function turnHash(turn) {
-  return createHash("sha256").update(JSON.stringify(turn)).digest("hex");
+function orderedFields(_key, value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+  return Object.fromEntries(Object.keys(value).sort().map((key) => [key, value[key]]));
 }
 
 function captureSnapshot(read, pending) {
@@ -216,6 +217,12 @@ function createTranscriptWatcher({ getTranscriptPath, getTranscriptFullPath, pol
       if (snapshot.byteOffset === 0) return [];
       const activeRun = await readWhileOpen(getActiveRun?.(sessionId));
       return stopped ? [] : buildTurnsFromSteps(snapshot.steps, { sessionId, activeRun, resolveIdentity });
+    }
+
+    function turnHash({ revision, ...content }) {
+      // Pre-projected replay turns can have a different property order from disk projections.
+      const json = JSON.stringify(content, resolveIdentity ? orderedFields : undefined);
+      return createHash("sha256").update(json).digest("hex");
     }
 
     function turnEvent(turn, source, revision) {
