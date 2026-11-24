@@ -7,6 +7,7 @@ const { createInterface } = require("node:readline");
 const { PLUGIN_VERSION, approvalActionStyle, nowISO } = require("./contracts");
 
 const STDERR_TAIL_LENGTH = 4096;
+const MAX_SESSION_LIST_PAGES = 100;
 
 // Each transport owns its request IDs, timers and pipes for one child lifetime.
 class StdioRpc extends EventEmitter {
@@ -114,6 +115,30 @@ function requireSessionId(session) {
     throw new Error("Invalid ACP response: missing sessionId");
   }
   return session.sessionId;
+}
+
+async function listSessionPages(rpc) {
+  const sessions = new Map();
+  const cursors = new Set();
+  let params = {};
+  for (let page = 0; page < MAX_SESSION_LIST_PAGES; page++) {
+    const result = await rpc.request("session/list", params).reply;
+    if (!Array.isArray(result?.sessions)) throw new Error("Invalid ACP session/list response");
+    for (const session of result.sessions) {
+      const sessionId = requireSessionId(session);
+      if (sessions.has(sessionId)) continue;
+      sessions.set(sessionId, {
+        sessionId, cwd: session.cwd ?? "", title: session.title ?? "", updatedAt: session.updatedAt ?? "",
+      });
+    }
+    const cursor = result.nextCursor ?? "";
+    if (cursor === "") return Array.from(sessions.values());
+    if (typeof cursor !== "string") throw new Error("Invalid ACP session/list nextCursor");
+    if (cursors.has(cursor)) throw new Error("Repeated ACP session/list cursor");
+    cursors.add(cursor);
+    params = { cursor };
+  }
+  throw new Error(`ACP session/list exceeds ${MAX_SESSION_LIST_PAGES} pages`);
 }
 
 function runSnapshot(run) {
@@ -307,15 +332,7 @@ function createAcpClient({
   async function listSessions() {
     const conn = await ready();
     if (!conn.listing) {
-      conn.listing = conn.rpc.request("session/list", {}).reply.then((result) => {
-        if (!Array.isArray(result?.sessions)) throw new Error("Invalid ACP session/list response");
-        return result.sessions.map((session) => ({
-          sessionId: requireSessionId(session),
-          cwd: session.cwd ?? "",
-          title: session.title ?? "",
-          updatedAt: session.updatedAt ?? "",
-        }));
-      }).finally(() => { conn.listing = null; });
+      conn.listing = listSessionPages(conn.rpc).finally(() => { conn.listing = null; });
     }
     return conn.listing;
   }

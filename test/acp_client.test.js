@@ -29,6 +29,31 @@ function mockAgent() {
     return { method: "session/update", params: { sessionId, update } };
   }
 
+  function listPage(id, params) {
+    if (mode === "paged-limit") {
+      assert.ok(listCount <= 100, "requested page 101");
+      assert.deepEqual(params, listCount === 1 ? {} : { cursor: String(listCount - 1) });
+      return send({ id, result: { sessions: [], nextCursor: String(listCount) } });
+    }
+    if (params.cursor === undefined) {
+      assert.deepEqual(params, {});
+      return send({ id, result: {
+        sessions: [{ sessionId: "s2", title: `list ${listCount}` }, { sessionId: "s1" }], nextCursor: "p2",
+      } });
+    }
+    if (params.cursor === "p2") {
+      assert.deepEqual(params, { cursor: "p2" });
+      if (mode === "paged-error" && listCount === 2) {
+        return send({ id, error: { code: -32001, message: "second page unavailable" } });
+      }
+      if (mode === "paged-timeout" && listCount === 2) return;
+      if (mode === "paged-cycle") assert.equal(listCount, 2, "requested a repeated cursor");
+      return send({ id, result: { sessions: [], nextCursor: mode === "paged-cycle" ? "p2" : "p3" } });
+    }
+    assert.deepEqual(params, { cursor: "p3" });
+    send({ id, result: { sessions: [{ sessionId: "s2", title: "overlap" }, { sessionId: "s3" }], nextCursor: "" } });
+  }
+
   function finishPrompt(turn, stopReason) {
     prompts.delete(turn.sessionId);
     send({ id: turn.id, result: { stopReason } });
@@ -115,8 +140,9 @@ function mockAgent() {
     if (method === undefined) return permissionReply(id, result);
     switch (method) {
       case "session/list": {
-        assert.deepEqual(params, {});
         listCount++;
+        if (mode.startsWith("paged-")) return listPage(id, params);
+        assert.deepEqual(params, {});
         for (const turn of prompts.values()) {
           if (turn.approved) finishPrompt(turn, "end_turn");
         }
@@ -241,6 +267,37 @@ test("list propagates RPC errors to all waiters and permits retry", async (t) =>
     assert.rejects(listing, { code: -32001, message: "list unavailable" })));
   assert.equal((await client.listSessions())[0].title, "list 2");
 });
+
+test("list shares the full pagination and keeps the first occurrence of each session", async (t) => {
+  const { client } = setup(t, "paged-list");
+  const [sessions, shared] = await Promise.all([client.listSessions(), client.listSessions()]);
+  assert.strictEqual(shared, sessions);
+  assert.deepEqual(sessions, [
+    { sessionId: "s2", cwd: "", title: "list 1", updatedAt: "" },
+    { sessionId: "s1", cwd: "", title: "", updatedAt: "" },
+    { sessionId: "s3", cwd: "", title: "", updatedAt: "" },
+  ]);
+});
+
+for (const [mode, error] of [
+  ["paged-error", { code: -32001, message: "second page unavailable" }],
+  ["paged-timeout", { code: "ETIMEDOUT" }],
+]) {
+  test(`${mode} rejects all list waiters and a retry starts from the first page`, async (t) => {
+    const { client } = setup(t, mode, { requestTimeoutMs: 750 });
+    await Promise.all([client.listSessions(), client.listSessions()].map((listing) => assert.rejects(listing, error)));
+    const retry = await client.listSessions();
+    assert.deepEqual(retry.map(({ sessionId }) => sessionId), ["s2", "s1", "s3"]);
+    assert.equal(retry[0].title, "list 3");
+  });
+}
+
+for (const [mode, error] of [["paged-cycle", /repeated.*cursor/i], ["paged-limit", /exceeds 100 pages/i]]) {
+  test(`${mode} rejects an unterminated session list`, async (t) => {
+    const { client } = setup(t, mode);
+    await assert.rejects(client.listSessions(), error);
+  });
+}
 
 test("list times out independently of a prompt waiting for human approval", { timeout: 6000 }, async (t) => {
   const { client } = setup(t, "timeout-list", { requestTimeoutMs: 750 });
