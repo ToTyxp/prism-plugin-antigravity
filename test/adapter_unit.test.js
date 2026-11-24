@@ -288,6 +288,19 @@ if (require.main === module) {
     assert.equal(acpClient.promptAsync.mock.callCount(), 1);
   });
 
+  test("closing the adapter settles waitForRun while approval is outstanding", { timeout: timeoutMs }, async (t) => {
+    const f = fixture(t);
+    const adapter = startAdapter(f);
+    const { Session, Receipt } = await adapter.startSessionWithMessage({
+      Message: { PrismMessageID: "shutdown", Text: "approval at shutdown" },
+    });
+    await adapter.listSessions();
+    assert.equal(adapter.readStatus(Session).approval_blocked, true);
+    const waiting = adapter.waitForRun(Session, Receipt.NativeMessageID);
+    await adapter.close();
+    assert.equal((await waiting).Status, "error");
+  });
+
   test("a disconnect after the prompt write preserves the receipt for retry", async (t) => {
     const f = fixture(t);
     const adapter = startAdapter(f);

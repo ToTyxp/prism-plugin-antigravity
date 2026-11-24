@@ -5,7 +5,20 @@ const { createAntigravityAdapter } = require("./src/adapter");
 
 async function main() {
   const adapter = createAntigravityAdapter();
-  await serve(adapter);
+  let closing;
+  function shutdown() {
+    if (!closing) closing = Promise.resolve(adapter.close()).catch(() => {});
+    return closing;
+  }
+  process.stdin.once("end", shutdown);
+  process.stdin.once("close", shutdown);
+  try {
+    await serve(adapter);
+  } finally {
+    process.stdin.off("end", shutdown);
+    process.stdin.off("close", shutdown);
+    await shutdown();
+  }
 }
 
 if (require.main === module) {

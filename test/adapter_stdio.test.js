@@ -73,12 +73,16 @@ function startBridge(f) {
     return frame.payload;
   }
 
+  function endInput() {
+    child.stdin.end();
+    return exited;
+  }
+
   async function close() {
     assert.deepEqual(await rpc("close"), { ok: true });
-    child.stdin.end();
-    assert.deepEqual(await exited, { code: 0, signal: null }, stderr);
+    assert.deepEqual(await endInput(), { code: 0, signal: null }, stderr);
   }
-  return { rpc, events, pluginEvent, history, close };
+  return { rpc, events, pluginEvent, history, close, endInput };
 }
 
 const desktop = { native_session_id: "desktop" };
@@ -279,6 +283,25 @@ test("a held prompt returns a receipt and publishes live, replayed and cleared a
   await rpc("unsubscribe", { subscription_id: "late" });
   await bridge.close();
   assert.deepEqual(f.audit().filter((e) => e.outcome).map((e) => e.outcome.outcome), ["selected", "cancelled"]);
+});
+
+test("Hub stdin EOF ends an approval-blocked waitForRun and exits both processes", { timeout: timeoutMs }, async (t) => {
+  const f = fixture(t);
+  const bridge = startBridge(f);
+  const { process_id } = await bridge.rpc("discover");
+  const { session, receipt } = await bridge.rpc("startSessionWithMessage", { message: message("eof", "approval at EOF") });
+  await bridge.rpc("listSessions");
+  const target = { session, run_id: receipt.native_message_id };
+  const waiting = bridge.rpc("waitForRun", target);
+  assert.equal((await bridge.rpc("readStatus", target)).status, "waiting_approval");
+
+  const start = performance.now();
+  const [event, exit] = await Promise.all([waiting, bridge.endInput()]);
+  assert.equal(event.status, "error");
+  assert.equal(event.payload.task_id, receipt.native_message_id);
+  assert.deepEqual(exit, { code: 0, signal: null });
+  assert.throws(() => process.kill(process_id, 0), { code: "ESRCH" });
+  assert.ok(performance.now() - start < 5000, "plugin and ACP child should exit within five seconds of EOF");
 });
 
 test("a rejected ACP prompt reports its reason on the wire and on retry after restart", async (t) => {
