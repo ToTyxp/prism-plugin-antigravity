@@ -293,16 +293,14 @@ function createAntigravityAdapter(options = {}) {
     if (typeof marker !== "string" || !marker.trim()) return;
     const direct = sessionRecord(dedupeStore.get(marker), sid);
     if (direct?.Receipt || direct?.rejected) return direct;
-    for (const run of sessionRuns.get(sid)?.values() ?? []) {
-      if (run.messageID === marker || run.record?.Visibility.Marker.includes(marker)) {
-        return sessionRecord(dedupeStore.get(run.messageID), sid) ?? run.record;
-      }
-    }
     const ids = dedupeStore.get(visibilityIndex(sid))?.messageIDs ?? [];
     for (const id of ids) {
       const saved = sessionRecord(dedupeStore.get(id), sid);
-      if (saved?.Visibility?.Marker.includes(marker)) return saved;
+      if (saved?.Visibility?.Marker?.includes(marker)) return saved;
     }
+    const recent = Array.from(sessionRuns.get(sid)?.values() ?? []);
+    const run = recent.findLast((item) => item.messageID === marker || item.record?.Visibility.Marker.includes(marker));
+    if (run) return sessionRecord(dedupeStore.get(run.messageID), sid) ?? run.record;
   }
 
   function transcriptEvidence(sid, marker) {
@@ -430,18 +428,18 @@ function createAntigravityAdapter(options = {}) {
   async function submit(session, cwd, message, draftID) {
     const id = required(message?.PrismMessageID, "Message.PrismMessageID");
     const prior = dedupeStore.get(id);
+    const saved = sessionRecord(prior, session?.NativeSessionID);
+    if (saved?.Receipt || saved?.rejected) {
+      const result = submissionResult(saved);
+      indexMessage(result.Session.NativeSessionID, id);
+      return result;
+    }
     // SDK dispatch is concurrent. Claim the ID before another RPC can allocate a session.
     const pending = submissions.get(id);
     if (pending) {
       const result = await pending;
       if (!session || result.Session.NativeSessionID === session.NativeSessionID) return result;
       return submit(session, cwd, message, draftID);
-    }
-    const saved = sessionRecord(prior, session?.NativeSessionID);
-    if (saved?.Receipt || saved?.rejected) {
-      const result = submissionResult(saved);
-      indexMessage(result.Session.NativeSessionID, id);
-      return result;
     }
     if (message.Text != null && typeof message.Text !== "string") throw new Error("Message.Text must be a string");
     const operation = deliver(session || prior?.Session, cwd, message, id, draftID)

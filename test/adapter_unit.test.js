@@ -244,7 +244,9 @@ if (require.main === module) {
     assert.deepEqual(record.Session, Session);
 
     const independent = { NativeSessionID: "other" };
-    const otherReceipt = await adapter.send(independent, { ...Message, Text: "ordinary turn" });
+    const sendingElsewhere = adapter.send(independent, { ...Message, Text: "ordinary turn" });
+    await assert.rejects(adapter.startSessionWithMessage({ Message }), { message: "prompt failed" });
+    const otherReceipt = await sendingElsewhere;
     for (const instance of [adapter, startAdapter(f)]) {
       for (const marker of [Message.PrismMessageID, "then reject"]) {
         const check = instance.verifyVisibility(Session, marker);
@@ -269,6 +271,23 @@ if (require.main === module) {
     assert.equal(onDisk.Receipt.Accepted, false);
     assert.equal(onDisk.Receipt.Visible, true);
     assert.match(onDisk.Visibility.Evidence, /transcript\.jsonl step_index=0/);
+  });
+
+  test("text visibility uses the latest matching receipt before and after restart", async (t) => {
+    const f = fixture(t);
+    const adapter = startAdapter(f);
+    const session = { NativeSessionID: "other" };
+    const marker = "approval then reject";
+    const first = await adapter.send(session, { PrismMessageID: "accepted", Text: "previous discussion of " + marker });
+    await adapter.waitForRun(session, first.NativeMessageID);
+    const last = await adapter.send(session, { PrismMessageID: "refused", Text: marker });
+    await adapter.listSessions();
+    await adapter.resolveApproval({ ApprovalRequestID: adapter.readDetail(session).approval.approval_request_id, ActionID: "allow" });
+    await adapter.waitForRun(session, last.NativeMessageID);
+    for (const instance of [adapter, startAdapter(f)]) {
+      assert.equal(instance.verifyVisibility(session, marker).FailureReason, "prompt failed");
+      assert.equal(instance.verifyVisibility(session, "accepted").Visible, true);
+    }
   });
 
   test("an explicit prompt error settled before the write acknowledgement survives receipt creation", async (t) => {
