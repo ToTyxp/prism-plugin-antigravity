@@ -110,83 +110,140 @@ function toolText(value) {
   return textContent(value) || (typeof value === "string" ? value : JSON.stringify(value));
 }
 
-function plannerProgress(step, progress) {
+const maxDetailLength = 2048;
+
+function boundedDetail(text) {
+  return text.length <= maxDetailLength ? text : text.slice(0, maxDetailLength - 1) + "…";
+}
+
+function compactArgs(args) {
+  if (args == null) return "";
+  if (typeof args !== "string") return boundedDetail(JSON.stringify(args));
+  try {
+    return boundedDetail(JSON.stringify(JSON.parse(args)));
+  } catch {
+    return boundedDetail(args.trim());
+  }
+}
+
+function plannerProgress(step, base, progress) {
   const thought = textContent(step.thinking);
-  if (thought.trim()) progress.push({ kind: "status", Content: thought });
+  if (thought.trim()) progress.push({
+    ...base, ID: base.ID + ":thinking", Kind: "status", Title: "Thinking", Detail: boundedDetail(thought),
+  });
   const content = textContent(step.content);
-  if (content.trim()) progress.push({ kind: "assistant_text", Content: content });
-  for (const call of step.tool_calls ?? []) {
+  if (content.trim()) progress.push({
+    ...base, ID: base.ID + ":text", Kind: "assistant_text", Title: "Assistant", Detail: content,
+  });
+  for (const [ordinal, call] of (step.tool_calls ?? []).entries()) {
     const tool = call.function ?? call;
-    const name = tool.name ?? call.tool_name ?? call.title ?? "";
+    const id = `${base.ID}:tool:${ordinal}`;
     progress.push({
-      kind: "tool", CallID: callId(call), Name: name,
-      Content: toolText(tool.arguments ?? tool.args ?? tool.input ?? call.rawInput ?? name),
+      ...base, ID: id, Kind: "tool", CallID: callId(call) || id,
+      Title: tool.name || call.tool_name || call.title || "Tool",
+      Detail: compactArgs(tool.arguments ?? tool.args ?? tool.input ?? call.rawInput),
+      Status: progressStatus(call.status, base.Status),
     });
   }
   return content;
 }
 
-function resultProgress(step, progress) {
+function resultProgress(step, base, progress) {
   const outputs = step.tool_outputs ?? step.tool_results ?? step.tool_result ?? step.tool_output ?? step.output ?? step.content;
   if (outputs == null && !callId(step)) return;
-  for (const output of Array.isArray(outputs) ? outputs : [outputs]) {
+  for (const [ordinal, output] of (Array.isArray(outputs) ? outputs : [outputs]).entries()) {
+    const id = `${base.ID}:result:${ordinal}`;
     progress.push({
-      kind: "tool_result", CallID: callId(output) || callId(step),
-      Content: toolText(output?.output ?? output?.content ?? output?.result ?? output),
+      ...base, ID: id, Kind: "tool_result", CallID: callId(output) || callId(step) || id,
+      Title: output?.tool_name || step.tool_name || "Tool result",
+      Detail: boundedDetail(toolText(output?.output ?? output?.content ?? output?.result ?? output)),
+      Status: progressStatus(output?.status, base.Status),
     });
   }
 }
 
-function stepTime(step, end = false) {
-  const value = (end ? step.completed_at ?? step.updated_at : step.started_at)
-    ?? step.timestamp ?? step.created_at;
+function isoTime(value) {
   if (value == null || value === "") return "";
   const date = new Date(value);
   return Number.isNaN(date.getTime()) ? "" : date.toISOString();
 }
 
-const runningSteps = new Set(["RUNNING", "IN_PROGRESS"]);
+function stepTime(step, end = false) {
+  return isoTime((end ? step.completed_at ?? step.updated_at : step.started_at) ?? step.timestamp ?? step.created_at);
+}
+
+// Undated replay chunks must keep the same wire timestamp on every projection.
+const unknownTime = new Date(0).toISOString();
+const runningSteps = new Set(["RUNNING", "IN_PROGRESS", "PENDING"]);
 const activeStates = new Set(["ACTIVE", "RUNNING", "WAITING_APPROVAL"]);
 const failedStates = new Set(["FAILED", "ERROR", "CANCELED", "CANCELLED"]);
 
+function progressStatus(value, fallback) {
+  const status = String(value ?? "").toUpperCase();
+  if (failedStates.has(status)) return "failed";
+  if (runningSteps.has(status)) return "running";
+  if (status === "COMPLETED" || status === "DONE") return "completed";
+  return fallback;
+}
+
+function collectProgress(replies, turnId, startedAt, fallbackStatus = "completed") {
+  const steps = [];
+  let visible = "";
+  let lastPlannerText;
+  for (const [ordinal, reply] of replies.entries()) {
+    const base = {
+      ID: `${turnId}:step:${ordinal}`, Status: progressStatus(reply.status, fallbackStatus),
+      CreatedAt: stepTime(reply) || stepTime(reply, true) || startedAt,
+    };
+    if (reply.type === "PLANNER_RESPONSE") {
+      lastPlannerText = plannerProgress(reply, base, steps);
+      if (lastPlannerText.trim()) visible = lastPlannerText;
+    } else if (reply.type === "GENERIC") {
+      resultProgress(reply, base, steps);
+    }
+  }
+  return { steps, visible, lastPlannerText };
+}
+
 function projectTurn({ index, anchor, replies }, sessionId, activeRun) {
   const turn_id = `turn-${index}`;
-  const messages = [{ Type: "text", Role: "user", Content: userText(anchor) }];
-  const turn = { session_id: sessionId, turn_id, order_key: String(index).padStart(10, "0"), messages };
   const last = replies.at(-1) ?? anchor;
   const lastStatus = String(last.status ?? "").toUpperCase();
   const runTurn = activeRun?.turn_id ?? activeRun?.turnId;
   const runSession = activeRun?.session_id ?? activeRun?.sessionId;
   const run = (runTurn == null || runTurn === turn_id) && (sessionId == null || runSession == null || runSession === sessionId)
     ? activeRun : null;
+  const startedAt = stepTime(anchor) || isoTime(run?.startedAt) || stepTime(replies[0] ?? anchor)
+    || stepTime(last, true) || unknownTime;
+  const updatedAt = stepTime(last, true) || stepTime(last) || startedAt;
+  const messages = [{
+    ID: turn_id + ":user", Role: "user", Type: "text", Content: userText(anchor),
+    Status: "completed", CreatedAt: startedAt, UpdatedAt: stepTime(anchor, true) || startedAt,
+  }];
+  const turn = { session_id: sessionId, turn_id, order_key: String(index).padStart(10, "0"), messages };
   const runStatus = String(run?.status ?? "").toUpperCase();
   const running = runningSteps.has(lastStatus) || activeStates.has(runStatus);
   const failed = failedStates.has(lastStatus) || failedStates.has(runStatus);
-  const steps = [];
-  let visible = "";
-  let lastPlannerText;
-  for (const reply of replies) {
-    if (reply.type === "PLANNER_RESPONSE") {
-      lastPlannerText = plannerProgress(reply, steps);
-      if (lastPlannerText.trim()) visible = lastPlannerText;
-    } else if (reply.type === "GENERIC") {
-      resultProgress(reply, steps);
-    }
-  }
+  const { steps, visible, lastPlannerText } = collectProgress(replies, turn_id, startedAt);
   if (!running && !failed && lastPlannerText === undefined && !steps.length) return turn;
 
-  const hasFinal = !running && lastPlannerText?.trim() && steps.at(-1)?.kind === "assistant_text";
-  const finalText = hasFinal ? steps.pop().Content : "";
-  const status = running ? "running" : failed || !finalText ? "failed" : "completed";
-  const startedAt = stepTime(anchor) || stepTime(replies[0] ?? anchor);
+  const hasFinal = !running && lastPlannerText?.trim() && steps.at(-1)?.Kind === "assistant_text";
+  const final = hasFinal ? steps.pop() : null;
+  const status = running ? "running" : failed ? "failed" : progressStatus(lastStatus, final ? "completed" : "failed");
   const progress = { Status: status, StartedAt: startedAt, Steps: steps };
   let content = run?.currentVisibleText ?? visible;
   if (!running) {
-    progress.CompletedAt = stepTime(last, true) || startedAt;
-    content = formatDurationZh(Date.parse(progress.CompletedAt) - Date.parse(startedAt));
+    progress.CompletedAt = updatedAt;
+    content = formatDurationZh(Date.parse(updatedAt) - Date.parse(startedAt));
   }
-  messages.push({ Type: "progress", Role: "assistant", Content: content, Status: status, Progress: progress });
-  if (finalText) messages.push({ Type: "text", Role: "assistant", Content: finalText, Status: status });
+  messages.push({
+    ID: turn_id + ":progress", Role: "assistant", Type: "progress", Content: content,
+    Status: status, CreatedAt: startedAt, UpdatedAt: updatedAt, Progress: progress,
+  });
+  if (!running) messages.push({
+    ID: turn_id + ":assistant", Role: "assistant", Type: "text", Content: final?.Detail ?? "",
+    Status: status, CreatedAt: final?.CreatedAt ?? updatedAt, UpdatedAt: updatedAt,
+  });
   return turn;
 }
 

@@ -29,6 +29,38 @@ function planner(index, content, status = "DONE") {
   return { step_index: index, type: "PLANNER_RESPONSE", content, status };
 }
 
+function assertWireFields(turn) {
+  const ids = new Set();
+  function checkRecord(record) {
+    assert.ok(record.ID.startsWith(turn.turn_id + ":"));
+    assert.ok(!ids.has(record.ID), record.ID);
+    ids.add(record.ID);
+    assert.ok(["running", "completed", "failed"].includes(record.Status));
+    assert.equal(new Date(record.CreatedAt).toISOString(), record.CreatedAt);
+  }
+  for (const message of turn.messages) {
+    checkRecord(message);
+    assert.equal(typeof message.Content, "string");
+    assert.ok(["user", "assistant"].includes(message.Role));
+    assert.ok(["text", "progress"].includes(message.Type));
+    assert.equal(new Date(message.UpdatedAt).toISOString(), message.UpdatedAt);
+    assert.equal(Object.hasOwn(message, "Progress"), message.Type === "progress");
+    if (message.Progress) {
+      const progress = message.Progress;
+      assert.equal(progress.Status, message.Status);
+      assert.equal(progress.StartedAt, message.CreatedAt);
+      assert.equal(progress.CompletedAt, message.Status === "running" ? undefined : message.UpdatedAt);
+      for (const step of progress.Steps) {
+        checkRecord(step);
+        assert.ok(["assistant_text", "tool", "tool_result", "status"].includes(step.Kind));
+        assert.ok(step.Title);
+        assert.equal(typeof step.Detail, "string");
+        if (step.Kind === "tool" || step.Kind === "tool_result") assert.ok(step.CallID);
+      }
+    }
+  }
+}
+
 test("only an outer, newline-delimited USER_REQUEST envelope is stripped", () => {
   assert.equal(stripUserRequestEnvelope("  <USER_REQUEST>\r\n  第一行\n第二行 \r\n</USER_REQUEST> "), "第一行\n第二行");
   assert.equal(stripUserRequestEnvelope("<USER_REQUEST>\n</USER_REQUEST>"), "");
@@ -109,6 +141,7 @@ test("running and terminal projections share an anchor and keep tool calls in ch
   ];
   const options = { sessionId: "session" };
   const [running] = buildTurnsFromSteps(entries, options);
+  assertWireFields(running);
   assert.equal(running.turn_id, "turn-7");
   assert.equal(running.order_key, "0000000007");
   assert.deepEqual(running.messages.map((m) => [m.Role, m.Type, m.Content]), [
@@ -119,14 +152,21 @@ test("running and terminal projections share an anchor and keep tool calls in ch
   assert.equal(progress.Status, "running");
   assert.equal(progress.StartedAt, "2026-01-01T10:00:00.000Z");
   assert.equal(Object.hasOwn(progress, "CompletedAt"), false);
-  assert.deepEqual(progress.Steps.map((s) => s.kind), ["status", "assistant_text", "tool", "tool_result", "assistant_text"]);
+  assert.deepEqual(progress.Steps.map((s) => [s.Kind, s.Title, s.Detail, s.Status]), [
+    ["status", "Thinking", "think", "completed"], ["assistant_text", "Assistant", "checking", "completed"],
+    ["tool", "read", '{"file":"a"}', "completed"], ["tool_result", "Tool result", "the result", "completed"],
+    ["assistant_text", "Assistant", "part", "running"],
+  ]);
   assert.deepEqual(progress.Steps.slice(2, 4).map((s) => s.CallID), ["c1", "c1"]);
 
   const final = { ...planner(10, "answer"), completed_at: "2026-01-01T10:01:03Z" };
   const turns = buildTurnsFromSteps([...entries, final], options);
   assert.equal(turns.length, 1);
   const [done] = turns;
+  assertWireFields(done);
   assert.equal(done.turn_id, running.turn_id);
+  assert.deepEqual(done.messages.map((m) => m.ID), ["turn-7:user", "turn-7:progress", "turn-7:assistant"]);
+  assert.deepEqual(running.messages.map((m) => m.ID), done.messages.slice(0, 2).map((m) => m.ID));
   assert.deepEqual(done.messages.map((m) => [m.Type, m.Content]), [
     ["text", "question"], ["progress", "已处理 1m 3s"], ["text", "answer"],
   ]);
@@ -154,10 +194,13 @@ test("an active run affects only the latest user turn, and empty and failed turn
     assert.deepEqual(lengths(buildTurnsFromSteps(entries, { sessionId: "s", activeRun: { status: "active", ...binding } })), [3, 1]);
   }
   const failure = (reply) => buildTurnsFromSteps([...entries, reply]).at(-1).messages;
-  assert.deepEqual(failure(planner(3, "", "FAILED")).map((m) => m.Status), [undefined, "failed"]);
-  assert.deepEqual(failure(planner(3, "partial answer", "FAILED")).map((m) => m.Status), [undefined, "failed", "failed"]);
+  assert.deepEqual(failure(planner(3, "", "FAILED")).map((m) => [m.Role, m.Type, m.Status, m.Content]), [
+    ["user", "text", "completed", "new"], ["assistant", "progress", "failed", "已处理 1s"],
+    ["assistant", "text", "failed", ""],
+  ]);
+  assert.deepEqual(failure(planner(3, "partial answer", "FAILED")).map((m) => m.Status), ["completed", "failed", "failed"]);
   assert.deepEqual(failure({ ...planner(3, "intermediate"), tool_calls: [{ id: "c" }] }).map((m) => m.Type),
-    ["text", "progress"]);
+    ["text", "progress", "text"]);
 });
 
 test("a failed empty response keeps earlier assistant text and tool output in progress", () => {
@@ -169,11 +212,30 @@ test("a failed empty response keeps earlier assistant text and tool output in pr
   ]);
   assert.equal(turn.turn_id, "turn-0042");
   assert.equal(turn.order_key, "0000000042");
-  assert.deepEqual(turn.messages.map((m) => m.Type), ["text", "progress"]);
+  assertWireFields(turn);
+  assert.deepEqual(turn.messages.map((m) => m.Type), ["text", "progress", "text"]);
+  assert.equal(turn.messages[2].Content, "");
   assert.equal(turn.messages[1].Status, "failed");
-  assert.deepEqual(turn.messages[1].Progress.Steps.map((s) => [s.kind, s.Content]), [
+  assert.deepEqual(turn.messages[1].Progress.Steps.map((s) => [s.Kind, s.Detail]), [
     ["tool", "file"], ["tool_result", "file contents"], ["assistant_text", "checking the result"],
   ]);
+});
+
+test("tool arguments are compact and large thoughts and tool results are bounded", () => {
+  const longText = "x".repeat(10_000);
+  const [turn] = buildTurnsFromSteps([
+    user(1, "inspect"), { ...planner(2, ""), thinking: longText, tool_calls: [
+      { id: "a", function: { name: "read", arguments: '{\n  "path": "a"\n}' } },
+      { id: "b", name: "write", args: { content: "body", path: "b" } },
+    ] },
+    { step_index: 3, type: "GENERIC", tool_outputs: [{ call_id: "a", output: longText }, { call_id: "b", output: "" }] },
+  ]);
+  assertWireFields(turn);
+  const [thought, read, write, result] = turn.messages[1].Progress.Steps;
+  assert.deepEqual([read.Detail, write.Detail], ['{"path":"a"}', '{"content":"body","path":"b"}']);
+  for (const { Detail } of [thought, result]) {
+    assert.ok(Detail.startsWith("x") && Detail.endsWith("…") && Detail.length < longText.length);
+  }
 });
 
 function chunk(sessionUpdate, text) {
@@ -199,12 +261,13 @@ test("ACP replay joins message chunks and projects thoughts, calls and results a
   const replay = updates.map((update) => ({ method: "session/update", params: { sessionId: "s", update } }));
   replay.push({ params: { sessionId: "other", update: chunk("user_message_chunk", "unrelated") } });
   const turns = mapAcpReplayToTurns(replay, { sessionId: "s" });
+  turns.forEach(assertWireFields);
   assert.deepEqual(turns.map((turn) => turn.messages.map((m) => m.Content)), [
     ["first question", "已处理 1s", "first answer"], ["second question", "已处理 1s", "second answer"],
   ]);
   const progress = turns[0].messages[1].Progress;
   assert.equal(progress.Status, "completed");
-  assert.deepEqual(progress.Steps.map((s) => [s.kind, s.Content]), [
+  assert.deepEqual(progress.Steps.map((s) => [s.Kind, s.Detail]), [
     ["status", "look closer"], ["assistant_text", "checking"], ["tool", '{"path":"a"}'], ["tool_result", "found"],
   ]);
   assert.deepEqual(progress.Steps.slice(2).map((s) => s.CallID), ["acp-call", "acp-call"]);
