@@ -214,6 +214,9 @@ test("a held prompt returns a receipt and publishes live, replayed and cleared a
   assert.equal(idle.approval, null);
   assert.equal(idle.run.approval_blocked, false);
   assert.equal(idle.conversation_id, "bound-conversation");
+  const hints = await rpc("listSessions");
+  assert.equal(hints.find((s) => s.native_session_id === session.native_session_id).prism_conversation_id, idle.conversation_id);
+  assert.equal(hints.find((s) => s.native_session_id === "other").prism_conversation_id, "");
   assert.equal(idle.primary_action, "send");
   assert.deepEqual(idle.interactive_controls, []);
 

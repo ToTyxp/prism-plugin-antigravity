@@ -174,9 +174,11 @@ if (require.main === module) {
     assert.equal((await otherStream.next()).value.Payload.detail_snapshot.approval, null);
     const nextOther = otherStream.next();
     const receipt = await adapter.send(session, { PrismMessageID: "direct", Text: "approval unbound" });
-    await adapter.listSessions(); // ACP processes this after issuing its permission request.
+    const sessions = await adapter.listSessions(); // ACP processes this after issuing its permission request.
     const detail = adapter.readDetail(session);
     assert.equal(detail.conversation_id, "conversation");
+    assert.equal(sessions.find((s) => s.NativeSessionID === "desktop").PrismConversationID, detail.conversation_id);
+    assert.equal(sessions.find((s) => s.NativeSessionID === "other").PrismConversationID, "");
     assert.equal(detail.primary_action, "approval");
     assert.equal(readStatus.call(undefined, session, receipt.NativeMessageID).approval_blocked, true);
     await resolveApproval.call(undefined, { ApprovalRequestID: detail.approval.approval_request_id, ActionID: "allow" });

@@ -95,7 +95,7 @@ function createAntigravityAdapter(options = {}) {
     return sessions.map(({ sessionId, title, cwd, updatedAt }) => {
       metadata.set(sessionId, { title, cwd, updatedAt });
       return {
-        ...nativeSession(sessionId, cwd), Title: title || sessionId, PrismConversationID: "",
+        ...nativeSession(sessionId, cwd), Title: title || sessionId, PrismConversationID: conversations.get(sessionId) || "",
         Active: Boolean(acpClient.getActiveRun(sessionId)), LastActivityAt: updatedAt || nowISO(),
         Metadata: { app_data_dir: config.appDataDir },
       };
