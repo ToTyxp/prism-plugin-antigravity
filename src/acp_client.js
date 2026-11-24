@@ -1,9 +1,10 @@
 "use strict";
 
 const { spawn } = require("node:child_process");
+const { randomUUID } = require("node:crypto");
 const { EventEmitter } = require("node:events");
 const { createInterface } = require("node:readline");
-const { PLUGIN_VERSION } = require("./contracts");
+const { PLUGIN_VERSION, approvalActionStyle, nowISO } = require("./contracts");
 
 const STDERR_TAIL_LENGTH = 4096;
 
@@ -100,6 +101,7 @@ class StdioRpc extends EventEmitter {
     const tail = this.stderrTail.trim();
     this.closedError = new Error(`ACP disconnected: ${reason}${tail ? "\n" + tail : ""}`);
     for (const finish of this.pending.values()) finish(this.closedError);
+    this.child.stdin.destroy();
     if (this.child.pid && this.child.exitCode === null && this.child.signalCode === null) {
       this.child.kill();
     }
@@ -114,6 +116,32 @@ function requireSessionId(session) {
   return session.sessionId;
 }
 
+function runSnapshot(run) {
+  return run ? { ...run, steps: structuredClone(run.steps) } : null;
+}
+
+function applyUpdate(run, update) {
+  switch (update.sessionUpdate) {
+    case "agent_message_chunk":
+      if (update.content?.type === "text" && typeof update.content.text === "string") {
+        run.preview += update.content.text;
+      }
+      break;
+    case "agent_thought_chunk":
+      run.steps.push(structuredClone(update));
+      break;
+    case "tool_call":
+    case "tool_call_update": {
+      const index = run.steps.findIndex((step) =>
+        step.sessionUpdate === "tool_call" && step.toolCallId === update.toolCallId);
+      const fields = { ...structuredClone(update), sessionUpdate: "tool_call" };
+      if (index < 0) run.steps.push(fields);
+      else run.steps[index] = { ...run.steps[index], ...fields };
+      break;
+    }
+  }
+}
+
 function createAcpClient({
   bin = "agy",
   args = ["acp"],
@@ -126,16 +154,102 @@ function createAcpClient({
   const events = new EventEmitter();
   let current = null;
 
+  function pendingFor(conn, sessionId) {
+    for (const record of conn.approvals.values()) {
+      if (record.approval.session_id === sessionId) return record;
+    }
+    return null;
+  }
+
+  function receivePermission(conn, { id, params }) {
+    const { sessionId, toolCall, options } = params ?? {};
+    if (!sessionId || !Array.isArray(options) || options.some((option) => typeof option?.optionId !== "string")) {
+      return { code: -32602, message: "Invalid session/request_permission params" };
+    }
+    for (const record of conn.approvals.values()) {
+      if (record._rpcId === id) return;
+    }
+    const run = conn.runs.get(sessionId);
+    const approval = {
+      approval_request_id: `acp-perm-${randomUUID()}`,
+      session_id: sessionId,
+      run_id: run?.runId ?? null,
+      tool_call: toolCall ?? null,
+      actions: options.map(({ optionId, name, kind }) => ({
+        id: optionId, label: name, style: approvalActionStyle(kind), available: true,
+        requires_input: false, kind,
+      })),
+    };
+    const record = { approval, _rpcId: id, generation: conn, replied: false };
+    conn.approvals.set(approval.approval_request_id, record);
+    if (conn.cancelling.has(sessionId)) {
+      // The permission request and our cancel can cross on the two pipes.
+      answerPermission(conn, record, { outcome: "cancelled" }, "cancelled").catch(() => {});
+      return;
+    }
+    if (run) {
+      run.status = "waiting_approval";
+      run.approval_blocked = true;
+    }
+    events.emit("approval.required", structuredClone(approval));
+    if (run && !conn.rpc.closedError) events.emit("run.updated", runSnapshot(run));
+  }
+
+  function clearApproval(conn, record, reason, actionId) {
+    const { session_id, approval_request_id } = record.approval;
+    if (!conn.approvals.delete(approval_request_id)) return;
+    const run = conn.runs.get(session_id);
+    if (run && !pendingFor(conn, session_id)) {
+      run.status = "running";
+      run.approval_blocked = false;
+    }
+    const cleared = { session_id, approval_request_id, reason };
+    if (reason === "resolved") cleared.action_id = actionId;
+    events.emit("approval.cleared", cleared);
+    if (run && !conn.rpc.closedError) events.emit("run.updated", runSnapshot(run));
+  }
+
+  async function answerPermission(conn, record, outcome, reason) {
+    // Claim the request before yielding to a second resolution or a concurrent cancel.
+    record.replied = true;
+    await conn.rpc.write({ id: record._rpcId, result: { outcome } });
+    clearApproval(conn, record, reason, outcome.optionId);
+  }
+
+  async function resolvePermission({ approvalRequestId, actionId, sessionId }) {
+    const conn = current;
+    const record = conn?.approvals.get(approvalRequestId);
+    if (!record || record.generation !== conn || conn.rpc.closedError) {
+      throw new Error(`Unknown or cleared approval: ${approvalRequestId}`);
+    }
+    if (record.replied) throw new Error(`Approval already replied: ${approvalRequestId}`);
+    if (sessionId !== undefined && sessionId !== record.approval.session_id) {
+      throw new Error(`Approval session mismatch: ${sessionId}`);
+    }
+    if (!record.approval.actions.some((action) => action.id === actionId)) {
+      throw new Error(`Unknown approval action: ${actionId}`);
+    }
+    await answerPermission(conn, record, { outcome: "selected", optionId: actionId }, "resolved");
+  }
+
   function handleCall(conn, message) {
     if (Object.hasOwn(message, "id")) {
-      conn.rpc.write({ id: message.id, error: { code: -32601, message: "Method not found" } })
-        .catch(() => {});
+      const error = message.method === "session/request_permission"
+        ? receivePermission(conn, message)
+        : { code: -32601, message: "Method not found" };
+      if (error) conn.rpc.write({ id: message.id, error }).catch(() => {});
     } else if (message.method === "session/update") {
       const params = message.params;
       if (!params?.sessionId || !params.update) return;
       const replay = conn.replays.get(params.sessionId);
-      if (replay) replay.push(params);
-      else events.emit("session.update", params);
+      if (replay) {
+        replay.push(params);
+        return;
+      }
+      const run = conn.runs.get(params.sessionId);
+      if (run) applyUpdate(run, params.update);
+      events.emit("session.update", params);
+      if (run && !conn.rpc.closedError) events.emit("run.updated", runSnapshot(run));
     }
   }
 
@@ -143,11 +257,16 @@ function createAcpClient({
     if (current) return current;
     const child = spawnImpl(bin, args, { env, cwd, stdio: ["pipe", "pipe", "pipe"] });
     const rpc = new StdioRpc(child, requestTimeoutMs);
-    const conn = { rpc, loads: new Map(), replays: new Map() };
+    const conn = {
+      rpc, loads: new Map(), replays: new Map(), runs: new Map(),
+      approvals: new Map(), cancelling: new Set(),
+    };
     current = conn;
     rpc.on("call", (message) => handleCall(conn, message));
     rpc.once("disconnected", (error) => {
       current = null;
+      conn.runs.clear();
+      for (const record of conn.approvals.values()) clearApproval(conn, record, "disconnected");
       events.emit("disconnected", error);
     });
     return conn;
@@ -201,9 +320,10 @@ function createAcpClient({
 
   async function loadSession({ sessionId, cwd, mcpServers = [] }) {
     const conn = await ready();
-    const previous = conn.loads.get(sessionId);
+    const previous = conn.loads.get(sessionId) ?? conn.runs.get(sessionId)?.done;
     const load = (async () => {
       if (previous) await previous.catch(() => {});
+      if (conn.rpc.closedError) throw conn.rpc.closedError;
       const replayEvents = [];
       conn.replays.set(sessionId, replayEvents);
       const raw = await conn.rpc.request("session/load", { sessionId, cwd, mcpServers }, {
@@ -223,18 +343,73 @@ function createAcpClient({
     }
   }
 
-  return {
+  async function promptAsync({ sessionId, text, runId = randomUUID() }) {
+    const conn = await ready();
+    for (;;) {
+      if (conn.runs.has(sessionId)) throw new Error(`session_busy: ${sessionId}`);
+      const loading = conn.loads.get(sessionId);
+      if (!loading) break;
+      await loading.catch(() => {});
+    }
+    const startedAt = nowISO();
+    const run = {
+      runId, sessionId, status: "running", approval_blocked: false, startedAt,
+      preview: "", steps: [], promptText: text,
+    };
+    const params = { sessionId, prompt: [{ type: "text", text }] };
+    const { written, reply } = conn.rpc.request("session/prompt", params, {
+      // The agent can wait for a human decision for the duration of a turn.
+      timeoutMs: 0,
+      onSettled() {
+        conn.runs.delete(sessionId);
+        conn.cancelling.delete(sessionId);
+      },
+    });
+    run.done = reply.then(({ stopReason }) => ({
+      runId, sessionId, status: stopReason === "cancelled" ? "cancelled" : "completed",
+      stopReason, preview: run.preview, error: null,
+    }));
+    // Completion can reject before the caller receives the write acknowledgement.
+    run.done.catch(() => {});
+    conn.runs.set(sessionId, run);
+    await written;
+    if (conn.rpc.closedError) throw conn.rpc.closedError;
+    events.emit("run.started", runSnapshot(run));
+    return { runId, sessionId, startedAt, done: run.done };
+  }
+
+  async function cancel({ sessionId }) {
+    const conn = current?.runs.has(sessionId) ? current : await ready();
+    if (conn.runs.has(sessionId)) conn.cancelling.add(sessionId);
+    const writes = [conn.rpc.write({ method: "session/cancel", params: { sessionId } })];
+    for (const record of conn.approvals.values()) {
+      if (!record.replied && record.approval.session_id === sessionId) {
+        writes.push(answerPermission(conn, record, { outcome: "cancelled" }, "cancelled"));
+      }
+    }
+    await Promise.all(writes);
+  }
+
+  return Object.assign(events, {
     async ensureInitialized() { return initialize(connection()); },
     listSessions,
     newSession,
     loadSession,
+    promptAsync,
+    cancel,
+    resolvePermission,
+    getActiveRun: (sessionId) => runSnapshot(current?.runs.get(sessionId)),
+    getPendingApproval(sessionId) {
+      const record = current && pendingFor(current, sessionId);
+      return record ? structuredClone(record.approval) : null;
+    },
+    getAllPendingApprovals() {
+      return Array.from(current?.approvals.values() ?? [], (record) => structuredClone(record.approval));
+    },
     isRunning: () => current !== null,
     getPid: () => current?.rpc.child.pid ?? null,
-    on: events.on.bind(events),
-    off: events.off.bind(events),
-    once: events.once.bind(events),
     close: () => current?.rpc.close("client closed"),
-  };
+  });
 }
 
 module.exports = { createAcpClient };

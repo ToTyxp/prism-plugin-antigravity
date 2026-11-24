@@ -3,6 +3,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const { spawn } = require("node:child_process");
+const { once } = require("node:events");
 const { PLUGIN_VERSION } = require("../src/contracts");
 const { createAcpClient } = require("../src/acp_client");
 
@@ -14,6 +15,8 @@ function mockAgent() {
   let initialized = false;
   let listCount = 0;
   const loading = new Set();
+  const prompts = new Map();
+  const permissions = new Map();
   let releaseFirstLoad;
 
   function send(...frames) {
@@ -26,9 +29,69 @@ function mockAgent() {
     return { method: "session/update", params: { sessionId, update } };
   }
 
+  function finishPrompt(turn, stopReason) {
+    prompts.delete(turn.sessionId);
+    send({ id: turn.id, result: { stopReason } });
+  }
+
+  function askPermission(turn, rpcId) {
+    permissions.set(rpcId, turn);
+    const request = { id: rpcId, method: "session/request_permission", params: {
+      sessionId: turn.sessionId, toolCall: { toolCallId: "t1", title: "Read project" },
+      options: [
+        { optionId: "allow", name: "Allow once", kind: "allow_once" },
+        { optionId: "deny", name: "Always deny", kind: "reject_always" },
+        { optionId: "defer", name: "Defer", kind: "other" },
+      ],
+    } };
+    send(request);
+    if (mode === "hold-approved") send(request);
+  }
+
+  function prompt(id, params) {
+    const { sessionId } = params;
+    const text = params.prompt[0].text;
+    assert.deepEqual(params, { sessionId, prompt: [{ type: "text", text }] });
+    assert.ok(!prompts.has(sessionId) && !loading.has(sessionId), "overlapping session writes");
+    const turn = { sessionId, text, id, cancelled: false, approved: false };
+    prompts.set(sessionId, turn);
+    if (text === "immediate") return finishPrompt(turn, "end_turn");
+    if (text === "fail") {
+      prompts.delete(sessionId);
+      return send({ id, error: { code: -32002, message: "prompt failed" } });
+    }
+    if (text === "late permission") return;
+    const updates = [
+      { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "consider" } },
+      { sessionUpdate: "tool_call", toolCallId: "t1", title: "Read project", status: "pending" },
+      { sessionUpdate: "tool_call_update", toolCallId: "t1", status: "completed" },
+    ];
+    send(...updates.map((update) => ({ method: "session/update", params: { sessionId, update } })),
+      chunk(sessionId, "Hel"));
+    // The server can use the same request ID as the outstanding client prompt.
+    askPermission(turn, id);
+    if (text === "two permissions") askPermission(turn, `second-${id}`);
+  }
+
+  function permissionReply(id, result) {
+    const turn = permissions.get(id);
+    assert.ok(turn, "duplicate or unsolicited permission reply");
+    permissions.delete(id);
+    if (turn.cancelled) {
+      assert.deepEqual(result, { outcome: { outcome: "cancelled" } });
+    } else {
+      assert.deepEqual(result, { outcome: { outcome: "selected", optionId: "allow" } });
+    }
+    if ([...permissions.values()].includes(turn)) return;
+    if (turn.cancelled) return finishPrompt(turn, "cancelled");
+    send(chunk(turn.sessionId, "lo"));
+    if (mode === "hold-approved") turn.approved = true;
+    else finishPrompt(turn, "end_turn");
+  }
+
   const input = createInterface({ input: process.stdin });
   input.on("line", (line) => {
-    const { jsonrpc, id, method, params } = JSON.parse(line);
+    const { jsonrpc, id, method, params, result } = JSON.parse(line);
     assert.equal(jsonrpc, "2.0");
     if (method === "initialize") {
       assert.equal(initialized, false);
@@ -45,11 +108,17 @@ function mockAgent() {
       return;
     }
     assert.ok(initialized);
+    if (method === undefined) return permissionReply(id, result);
     switch (method) {
       case "session/list": {
         assert.deepEqual(params, {});
         listCount++;
-        if (mode === "crash-list") {
+        for (const turn of prompts.values()) {
+          if (turn.approved) finishPrompt(turn, "end_turn");
+        }
+        if (mode === "hold-list") {
+          send(chunk("barrier", "list received"));
+        } else if (mode === "crash-list") {
           process.stderr.write("discard this prefix" + ".".repeat(16000) + " mock crash", () => process.exit(17));
         } else if (mode === "error-list" && listCount === 1) {
           send({ id, error: { code: -32001, message: "list unavailable" } });
@@ -69,8 +138,10 @@ function mockAgent() {
       case "session/load": {
         const { sessionId, cwd } = params;
         assert.ok(!loading.has(sessionId), "overlapping session/load");
+        assert.ok(!prompts.has(sessionId), "load interleaved with prompt on the same session");
         loading.add(sessionId);
         send(chunk(sessionId, `start ${cwd}`));
+        if (mode === "live-during-replay" && sessionId === "history") send(chunk("live", "!"));
         const finish = () => {
           loading.delete(sessionId);
           send(chunk(sessionId, `end ${cwd}`), { id, result: { ...params } }, chunk(sessionId, "live"));
@@ -83,10 +154,41 @@ function mockAgent() {
         }
         break;
       }
+      case "session/prompt":
+        prompt(id, params);
+        break;
+      case "session/cancel": {
+        assert.equal(id, undefined);
+        assert.deepEqual(params, { sessionId: params.sessionId });
+        const turn = prompts.get(params.sessionId);
+        assert.ok(turn);
+        turn.cancelled = true;
+        if (turn.text === "late permission") askPermission(turn, turn.id);
+        else if (![...permissions.values()].includes(turn)) finishPrompt(turn, "cancelled");
+        break;
+      }
       default:
         throw new Error(`Unexpected client method ${method}`);
     }
   });
+}
+
+function nextApprovals(client, count) {
+  return new Promise((resolve) => {
+    const found = [];
+    function collect(approval) {
+      found.push(approval);
+      if (found.length === count) {
+        client.off("approval.required", collect);
+        resolve(found);
+      }
+    }
+    client.on("approval.required", collect);
+  });
+}
+
+function select(approval) {
+  return { approvalRequestId: approval.approval_request_id, actionId: "allow", sessionId: approval.session_id };
 }
 
 function setup(t, mode = "", options = {}) {
@@ -98,6 +200,7 @@ function setup(t, mode = "", options = {}) {
     env: { ...process.env, EXPECTED_CLIENT_INFO: JSON.stringify(clientInfo) },
     cwd: process.cwd(),
     spawnImpl,
+    requestTimeoutMs: 3000,
     ...options,
   });
   t.after(() => client.close());
@@ -135,9 +238,14 @@ test("list propagates RPC errors to all waiters and permits retry", async (t) =>
   assert.equal((await client.listSessions())[0].title, "list 2");
 });
 
-test("list rejects an unanswered request on timeout", async (t) => {
+test("list times out independently of a prompt waiting for human approval", { timeout: 6000 }, async (t) => {
   const { client } = setup(t, "timeout-list", { requestTimeoutMs: 750 });
+  const required = once(client, "approval.required");
+  const run = await client.promptAsync({ sessionId: "s1", text: "hello" });
+  const [approval] = await required;
   await assert.rejects(client.listSessions(), /session\/list timed out/);
+  await client.resolvePermission(select(approval));
+  assert.equal((await run.done).status, "completed");
   assert.equal((await client.listSessions())[0].title, "list 2");
 });
 
@@ -181,4 +289,197 @@ test("load serializes each session and isolates concurrent replays up to their r
     ]);
   }
   assert.deepEqual(live.map((event) => event.update.content.text), ["live", "live", "live"]);
+});
+
+const turnTimeout = { timeout: 6000 };
+
+test("a timed-out replay rejects its queued prompt and releases the child for restart", turnTimeout, async (t) => {
+  const { client } = setup(t, "", { requestTimeoutMs: 750 });
+  await Promise.all([
+    assert.rejects(client.loadSession({ sessionId: "a", cwd: "/first" }), /session\/load timed out/),
+    assert.rejects(client.promptAsync({ sessionId: "a", text: "immediate" }), /disconnected/),
+  ]);
+  assert.equal(client.isRunning(), false);
+  const next = await client.promptAsync({ sessionId: "a", text: "immediate" });
+  assert.equal((await next.done).preview, "");
+});
+
+test("prompt returns a live handle, streams updates and answers a permission exactly once", turnTimeout, async (t) => {
+  const { client } = setup(t, "hold-approved");
+  const started = once(client, "run.started");
+  const approvals = [];
+  const cleared = [];
+  const updates = [];
+  client.on("approval.required", (approval) => approvals.push(approval));
+  client.on("approval.cleared", (event) => cleared.push(event));
+  client.on("run.updated", (run) => updates.push(run));
+  const required = once(client, "approval.required");
+  const handle = await client.promptAsync({ sessionId: "s1", runId: "r1", text: "hello" });
+  const [initial] = await started;
+  assert.deepEqual(initial, {
+    ...handle, status: "running", approval_blocked: false, preview: "", steps: [], promptText: "hello",
+  });
+  assert.equal(new Date(handle.startedAt).toISOString(), handle.startedAt);
+  const [approval] = await required;
+  await client.listSessions(); // Both copies of the outstanding request precede this reply.
+  assert.match(approval.approval_request_id, /^acp-perm-[0-9a-f-]{36}$/);
+  assert.equal(approval.session_id, "s1");
+  assert.equal(approval.run_id, "r1");
+  assert.equal(approval.tool_call.title, "Read project");
+  assert.equal(Object.hasOwn(approval, "_rpcId"), false);
+  assert.equal(Object.hasOwn(approval, "generation"), false);
+  assert.deepEqual(approval.actions, [
+    { id: "allow", label: "Allow once", style: "primary", available: true, requires_input: false, kind: "allow_once" },
+    { id: "deny", label: "Always deny", style: "danger", available: true, requires_input: false, kind: "reject_always" },
+    { id: "defer", label: "Defer", style: "secondary", available: true, requires_input: false, kind: "other" },
+  ]);
+  assert.deepEqual(client.getPendingApproval("s1"), approval);
+  assert.deepEqual(client.getAllPendingApprovals(), [approval]);
+  const waiting = client.getActiveRun("s1");
+  assert.equal(waiting.done, handle.done);
+  assert.equal(waiting.status, "waiting_approval");
+  assert.equal(waiting.approval_blocked, true);
+  assert.equal(waiting.preview, "Hel");
+  assert.deepEqual(waiting.steps, [
+    { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "consider" } },
+    { sessionUpdate: "tool_call", toolCallId: "t1", title: "Read project", status: "completed" },
+  ]);
+  assert.equal(updates.at(-1).status, "waiting_approval");
+  await assert.rejects(client.promptAsync({ sessionId: "s1", text: "busy" }), /^Error: session_busy: s1$/);
+
+  const choice = select(approval);
+  await assert.rejects(client.resolvePermission({ ...choice, sessionId: "other" }), /session mismatch/i);
+  client.getPendingApproval("s1").actions.push({ id: "invented" });
+  await assert.rejects(client.resolvePermission({ ...choice, actionId: "invented" }), /action/i);
+  await Promise.all([
+    client.resolvePermission(choice), assert.rejects(client.resolvePermission(choice), /already replied/i),
+  ]);
+  await assert.rejects(client.resolvePermission(choice), /cleared/i);
+  assert.equal(client.getPendingApproval("s1"), null);
+  assert.equal(client.getActiveRun("s1").status, "running");
+  assert.equal(client.getActiveRun("s1").approval_blocked, false);
+  assert.deepEqual(cleared, [{
+    session_id: "s1", approval_request_id: choice.approvalRequestId, reason: "resolved", action_id: "allow",
+  }]);
+  await client.listSessions(); // The agent finishes its approved turn at this barrier.
+  assert.deepEqual(await handle.done, {
+    runId: "r1", sessionId: "s1", status: "completed", stopReason: "end_turn", preview: "Hello", error: null,
+  });
+  assert.equal(approvals.length, 1);
+  assert.equal(client.getActiveRun("s1"), null);
+});
+
+test("a concurrent replay leaves a live run intact and its own session load waits", turnTimeout, async (t) => {
+  const { client } = setup(t, "live-during-replay");
+  const live = [];
+  client.on("session.update", (event) => live.push(event));
+  const required = once(client, "approval.required");
+  const handle = await client.promptAsync({ sessionId: "live", text: "hello" });
+  const [approval] = await required;
+  const queued = client.loadSession({ sessionId: "live", cwd: "/after-run" });
+  const history = await client.loadSession({ sessionId: "history", cwd: "/history" });
+  assert.equal(history.replayEvents.length, 2);
+  assert.equal(client.getActiveRun("live").preview, "Hel!");
+  await client.resolvePermission(select(approval));
+  assert.equal((await handle.done).preview, "Hel!lo");
+  assert.equal((await queued).replayEvents.length, 2);
+  assert.ok(live.every(({ update }) => !/^(start|end) /.test(update.content?.text)));
+});
+
+test("prompts wait for their session replay and only one concurrent prompt starts", turnTimeout, async (t) => {
+  const { client } = setup(t);
+  const required = once(client, "approval.required");
+  const [, run] = await Promise.all([
+    client.loadSession({ sessionId: "a", cwd: "/first" }),
+    client.promptAsync({ sessionId: "a", text: "hello" }),
+    assert.rejects(client.promptAsync({ sessionId: "a", text: "again" }), /session_busy: a/),
+    client.loadSession({ sessionId: "b", cwd: "/other" }),
+  ]);
+  const [approval] = await required;
+  await client.resolvePermission(select(approval));
+  assert.equal((await run.done).preview, "Hello");
+});
+
+test("cancel clears the outstanding permission and leaves the other session running", turnTimeout, async (t) => {
+  const { client } = setup(t);
+  const required = nextApprovals(client, 3);
+  const [a, b] = await Promise.all([
+    client.promptAsync({ sessionId: "a", text: "two permissions" }),
+    client.promptAsync({ sessionId: "b", text: "hello" }),
+  ]);
+  const approvals = await required;
+  const [first, second] = approvals.filter((item) => item.session_id === "a");
+  const other = approvals.find((item) => item.session_id === "b");
+  await client.resolvePermission(select(first));
+  assert.equal(client.getActiveRun("a").status, "waiting_approval");
+  const cleared = once(client, "approval.cleared");
+  await Promise.all([
+    client.cancel({ sessionId: "a" }), assert.rejects(client.resolvePermission(select(second)), /already replied/i),
+  ]);
+  assert.deepEqual((await cleared)[0], {
+    session_id: "a", approval_request_id: second.approval_request_id, reason: "cancelled",
+  });
+  assert.deepEqual(await a.done, {
+    sessionId: "a", runId: a.runId, status: "cancelled", stopReason: "cancelled", preview: "Hel", error: null,
+  });
+  assert.deepEqual(client.getAllPendingApprovals(), [other]);
+  await client.resolvePermission(select(other));
+  assert.equal((await b.done).status, "completed");
+});
+
+test("a permission crossing an in-flight cancel receives a cancelled reply", turnTimeout, async (t) => {
+  const { client } = setup(t);
+  const run = await client.promptAsync({ sessionId: "s1", text: "late permission" });
+  await client.cancel({ sessionId: "s1" });
+  assert.equal((await run.done).stopReason, "cancelled");
+  assert.deepEqual(client.getAllPendingApprovals(), []);
+});
+
+for (const [caseName, mode] of [["child crash", "crash-list"], ["client close", "hold-list"]]) {
+  test(`${caseName} rejects active work and clears every approval before restart`, turnTimeout, async (t) => {
+    const { client } = setup(t, mode);
+    const required = nextApprovals(client, 3);
+    const cleared = [];
+    let disconnects = 0;
+    client.on("approval.cleared", (event) => cleared.push(event));
+    client.on("disconnected", () => { disconnects++; });
+    const runs = await Promise.all([
+      client.promptAsync({ sessionId: "a", text: "two permissions" }),
+      client.promptAsync({ sessionId: "b", text: "hello" }),
+    ]);
+    const approvals = await required;
+    assert.equal(client.getAllPendingApprovals().length, 3);
+    const stopped = runs.map((run) => assert.rejects(run.done, /disconnected/));
+    const received = mode === "hold-list" && once(client, "session.update");
+    const listing = assert.rejects(client.listSessions(), /disconnected/);
+    if (mode === "hold-list") {
+      assert.equal((await received)[0].sessionId, "barrier");
+      client.close();
+    }
+    await Promise.all([...stopped, listing]);
+    assert.equal(client.getPid(), null);
+    assert.equal(client.getActiveRun("a"), null);
+    assert.deepEqual(client.getAllPendingApprovals(), []);
+    assert.deepEqual(cleared, approvals.map(({ session_id, approval_request_id }) => ({
+      session_id, approval_request_id, reason: "disconnected",
+    })));
+    client.close();
+    assert.equal(disconnects, 1);
+
+    const next = once(client, "approval.required");
+    const restarted = await client.promptAsync({ sessionId: "a", text: "hello" });
+    const [fresh] = await next;
+    await assert.rejects(client.resolvePermission(select(approvals[0])), /cleared/i);
+    assert.deepEqual(client.getPendingApproval("a"), fresh);
+    await client.resolvePermission(select(fresh));
+    assert.equal((await restarted.done).status, "completed");
+  });
+}
+
+test("a prompt RPC error rejects completion and releases the session for another turn", turnTimeout, async (t) => {
+  const { client } = setup(t);
+  const failed = await client.promptAsync({ sessionId: "s1", text: "fail" });
+  await assert.rejects(failed.done, { code: -32002, message: "prompt failed" });
+  const next = await client.promptAsync({ sessionId: "s1", text: "immediate" });
+  assert.equal((await next.done).status, "completed");
 });
