@@ -270,13 +270,15 @@ test("non-live pages clamp the window, emit newest first and finish with end", a
     assert.deepEqual(events.map(eventFields), Array.from({ length: size }, (_, i) =>
       ["history", "turn", "initial", "append", 1, `turn-${22 - i}`]));
   }
+  const getActiveRun = t.mock.fn();
   for (const contents of ["", JSON.stringify(user(99, "unterminated"))]) {
     fs.writeFileSync(paths.file, contents);
-    const stream = watcher.createHistoryStream({ sessionId: "s", streamId: "empty", fallbackReplay });
+    const stream = watcher.createHistoryStream({ sessionId: "s", streamId: "empty", fallbackReplay, getActiveRun });
     assert.deepEqual((await stream.next()).value, { stream_id: "empty", type: "end" });
     assert.equal((await stream.next()).done, true);
   }
   assert.equal(fallbackReplay.mock.callCount(), 0);
+  assert.equal(getActiveRun.mock.callCount(), 0);
 });
 
 test("live nudges update a running turn without a filesystem change", { timeout: 3000 }, async (t) => {

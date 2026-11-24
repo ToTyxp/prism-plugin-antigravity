@@ -127,6 +127,7 @@ function createTranscriptWatcher({ getTranscriptPath, getTranscriptFullPath, pol
     }
 
     async function project(snapshot) {
+      if (snapshot.byteOffset === 0) return [];
       const activeRun = await readWhileOpen(getActiveRun?.(sessionId));
       return stopped ? [] : buildTurnsFromSteps(snapshot.steps, { sessionId, activeRun });
     }
