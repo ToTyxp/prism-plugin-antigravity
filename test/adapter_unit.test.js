@@ -179,6 +179,29 @@ if (require.main === module) {
     assert.deepEqual(await pending, { done: true });
   });
 
+  test("a stale task cannot interrupt the current run or clear its approval", async (t) => {
+    const f = fixture(t);
+    const adapter = createAntigravityAdapter({ env: f.env, childEnv: f.env });
+    f.cleanup.push(adapter.close);
+    const session = { NativeSessionID: "other" };
+    const old = await adapter.send(session, { PrismMessageID: "old", Text: "first turn" });
+    await adapter.waitForRun(session, old.NativeMessageID);
+    const stale = { message: `stale_task: task ${old.NativeMessageID} is not the active run for session other` };
+    await assert.rejects(adapter.interrupt(session, old.NativeMessageID), stale);
+
+    const current = await adapter.send(session, { PrismMessageID: "new", Text: "approval for second turn" });
+    await adapter.listSessions();
+    const approval = adapter.readDetail(session).approval;
+    assert.equal(approval.run_id, current.NativeMessageID);
+    await assert.rejects(adapter.interrupt(session, old.NativeMessageID), stale);
+    assert.deepEqual(adapter.readDetail(session).approval, approval);
+    assert.equal(adapter.readStatus(session, current.NativeMessageID).status, "waiting_approval");
+
+    await adapter.interrupt(session);
+    assert.equal((await adapter.waitForRun(session, current.NativeMessageID)).Status, "cancelled");
+    assert.equal(f.audit().filter((row) => row.method === "session/cancel").length, 1);
+  });
+
   test("drafts expire after two minutes and rejected draft starts can be retried", async (t) => {
     const f = fixture(t);
     const adapter = createAntigravityAdapter({ env: f.env, childEnv: f.env });

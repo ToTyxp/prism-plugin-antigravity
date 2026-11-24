@@ -254,6 +254,9 @@ test("a held prompt returns a receipt and publishes live, replayed and cleared a
   const cancelled = await rpc("send", { session, message: message("cancel", "approval then cancel") });
   const waiting = await pluginEvent("early", "approval.required", (e) => e.payload.approval.run_id === cancelled.native_message_id);
   assert.equal(waiting.payload.detail_snapshot.primary_action, "approval");
+  await assert.rejects(rpc("interrupt", { session, task_id: run_id }), /stale_task/);
+  assert.deepEqual((await rpc("readDetail", { session })).approval, waiting.payload.approval);
+  assert.equal(f.audit().some((e) => e.method === "session/cancel"), false);
   const beforeCancel = bridge.events.length;
   await rpc("interrupt", { session, task_id: cancelled.native_message_id });
   await pluginEvent("early", "desktop.state.changed", cleared, beforeCancel);

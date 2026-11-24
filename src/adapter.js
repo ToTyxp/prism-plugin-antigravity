@@ -507,9 +507,12 @@ function createAntigravityAdapter(options = {}) {
     for (const sub of subscribers.get(sid) ?? []) sub.publish(approval);
   }
 
-  async function interrupt(session) {
+  async function interrupt(session, taskID) {
     ensureOpen();
     const sessionId = sessionID(session);
+    if (taskID && acpClient.getActiveRun(sessionId)?.runId !== taskID) {
+      throw new Error(`stale_task: task ${taskID} is not the active run for session ${sessionId}`);
+    }
     await acpClient.cancel({ sessionId });
     publishState(sessionId);
   }
