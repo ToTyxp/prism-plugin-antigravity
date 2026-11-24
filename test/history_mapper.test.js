@@ -242,6 +242,47 @@ function chunk(sessionUpdate, text) {
   return { sessionUpdate, content: { type: "text", text } };
 }
 
+test("a new ACP run stays off completed history until its user anchor arrives", () => {
+  const previous = [
+    { ...user(0, "same prompt"), timestamp: "2026-01-01T10:00:00Z" }, planner(1, "previous answer"),
+  ];
+  const activeRun = {
+    runId: "r", sessionId: "s", startedAt: "2026-01-01T10:01:00Z", status: "running",
+    promptText: " same  prompt ", preview: "live preview", currentVisibleText: "legacy preview",
+    steps: [chunk("agent_thought_chunk", "checking"), {
+      sessionUpdate: "tool_call", toolCallId: "c1", title: "read", status: "completed",
+      rawInput: { path: "a" }, rawOutput: "contents",
+    }],
+  };
+  const project = (steps, run) => buildTurnsFromSteps(steps, { sessionId: "s", activeRun: run });
+  const initial = project(previous);
+  assert.deepEqual(project(previous, activeRun), initial);
+  assert.deepEqual(project(previous, { ...activeRun, promptText: "" }), initial);
+  const different = [{ ...user(0, "other prompt"), timestamp: activeRun.startedAt }, planner(1, "done")];
+  assert.deepEqual(project(different, activeRun), project(different));
+
+  const anchor = { ...user(2, "<USER_REQUEST>\r\nsame prompt\r\n</USER_REQUEST>"), timestamp: activeRun.startedAt };
+  const entries = [...previous, anchor];
+  const [old, live] = project(entries, activeRun);
+  assert.deepEqual(old, initial[0]);
+  assertWireFields(live);
+  assert.deepEqual(live.messages.map((m) => [m.Type, m.Content]), [["text", "same prompt"], ["progress", "live preview"]]);
+  assert.deepEqual(live.messages[1].Progress.Steps.map((s) => [s.Kind, s.CallID, s.Title, s.Detail, s.Status]), [
+    ["status", undefined, "Thinking", "checking", "running"],
+    ["tool", "c1", "read", '{"path":"a"}', "completed"], ["tool_result", "c1", "read", "contents", "completed"],
+  ]);
+  const earlyAnchor = { ...anchor, timestamp: "2026-01-01T10:00:59Z" };
+  assert.equal(project([...previous, earlyAnchor], activeRun)[1].messages[1].Content, "live preview");
+
+  entries.push({ ...planner(3, "disk preview", "RUNNING"), thinking: "checking", tool_calls: [{ id: "c1", name: "read" }] });
+  const progress = project(entries, activeRun)[1].messages[1];
+  assert.equal(progress.Content, "live preview");
+  assert.deepEqual(progress.Progress.Steps.map((step) => step.Kind), ["status", "assistant_text", "tool", "tool_result"]);
+  assert.equal(progress.Progress.Steps[2].Detail, '{"path":"a"}');
+  assert.equal(project(entries, { ...activeRun, preview: "" })[1].messages[1].Content, "legacy preview");
+  assert.equal(project(entries, { ...activeRun, preview: "", currentVisibleText: "" })[1].messages[1].Content, "disk preview");
+});
+
 test("ACP replay joins message chunks and projects thoughts, calls and results as completed history", () => {
   const updates = [
     chunk("user_message_chunk", "<USER_REQUEST>\nfirst "),
@@ -272,6 +313,12 @@ test("ACP replay joins message chunks and projects thoughts, calls and results a
   ]);
   assert.deepEqual(progress.Steps.slice(2).map((s) => s.CallID), ["acp-call", "acp-call"]);
   assert.deepEqual(mapAcpReplayToTurns(updates, { sessionId: "s" }), turns);
+  const [merged] = mapAcpReplayToTurns([
+    updates[0], { ...updates[5], rawOutput: "found", status: "completed" }, updates[8],
+  ]);
+  assert.deepEqual(merged.messages[1].Progress.Steps.map((s) => [s.Kind, s.CallID]), [
+    ["tool", "acp-call"], ["tool_result", "acp-call"],
+  ]);
 });
 
 function watcherFor(t, { file, fullPath }) {

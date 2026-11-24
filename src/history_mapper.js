@@ -11,6 +11,10 @@ function stripUserRequestEnvelope(text) {
   return trimmed;
 }
 
+function normalizedPrompt(text) {
+  return stripUserRequestEnvelope(text).replace(/\s+/gu, " ");
+}
+
 function readJsonLines(filePath) {
   let fd;
   try {
@@ -198,6 +202,7 @@ function collectProgress(replies, turnId, startedAt, fallbackStatus = "completed
     if (reply.type === "PLANNER_RESPONSE") {
       lastPlannerText = plannerProgress(reply, base, steps);
       if (lastPlannerText.trim()) visible = lastPlannerText;
+      if (reply.tool_outputs) resultProgress(reply, base, steps);
     } else if (reply.type === "GENERIC") {
       resultProgress(reply, base, steps);
     }
@@ -205,14 +210,48 @@ function collectProgress(replies, turnId, startedAt, fallbackStatus = "completed
   return { steps, visible, lastPlannerText };
 }
 
+function matchingRun(run, sessionId, turnId, anchor, lastReply) {
+  if (!run) return null;
+  const runTurn = run.turn_id ?? run.turnId;
+  const runSession = run.session_id ?? run.sessionId;
+  if (runTurn != null && runTurn !== turnId) return null;
+  if (sessionId != null && runSession != null && runSession !== sessionId) return null;
+  const prompt = normalizedPrompt(run.promptText);
+  if (prompt && prompt !== normalizedPrompt(userText(anchor))) return null;
+
+  const anchorTime = stepTime(anchor) || stepTime(anchor, true) || (lastReply && stepTime(lastReply, true));
+  const unfinished = !lastReply || runningSteps.has(String(lastReply.status).toUpperCase());
+  // A submitted user row can precede the ACP timestamp. A finished earlier turn
+  // with the same prompt cannot establish that binding.
+  const runStart = isoTime(run.startedAt);
+  if (runStart && anchorTime && anchorTime < runStart && !(prompt && unfinished)) return null;
+  if (runStart && !anchorTime && !unfinished && runTurn == null) return null;
+  return run;
+}
+
+function mergeLiveSteps(steps, run, turnId, startedAt) {
+  if (!run.steps?.length) return;
+  const liveReplies = acpSteps(run.steps, run.sessionId);
+  const live = collectProgress(liveReplies, turnId + ":live", startedAt, "running");
+  const key = (step) => step.Kind + ":" + (step.CallID ?? step.Detail);
+  const onDisk = new Map(steps.map((step) => [key(step), step]));
+  for (const step of live.steps) {
+    const match = onDisk.get(key(step));
+    if (!match) {
+      steps.push(step);
+    } else if (step.CallID) {
+      match.Status = step.Status;
+      if (step.Detail) match.Detail = step.Detail;
+      if (match.Title === "Tool" || match.Title === "Tool result") match.Title = step.Title;
+    }
+  }
+}
+
 function projectTurn({ index, anchor, replies }, sessionId, activeRun) {
   const turn_id = `turn-${index}`;
   const last = replies.at(-1) ?? anchor;
   const lastStatus = String(last.status ?? "").toUpperCase();
-  const runTurn = activeRun?.turn_id ?? activeRun?.turnId;
-  const runSession = activeRun?.session_id ?? activeRun?.sessionId;
-  const run = (runTurn == null || runTurn === turn_id) && (sessionId == null || runSession == null || runSession === sessionId)
-    ? activeRun : null;
+  const run = matchingRun(activeRun, sessionId, turn_id, anchor, replies.at(-1));
   const startedAt = stepTime(anchor) || isoTime(run?.startedAt) || stepTime(replies[0] ?? anchor)
     || stepTime(last, true) || unknownTime;
   const updatedAt = stepTime(last, true) || stepTime(last) || startedAt;
@@ -225,13 +264,14 @@ function projectTurn({ index, anchor, replies }, sessionId, activeRun) {
   const running = runningSteps.has(lastStatus) || activeStates.has(runStatus);
   const failed = failedStates.has(lastStatus) || failedStates.has(runStatus);
   const { steps, visible, lastPlannerText } = collectProgress(replies, turn_id, startedAt);
+  if (run && running) mergeLiveSteps(steps, run, turn_id, startedAt);
   if (!running && !failed && lastPlannerText === undefined && !steps.length) return turn;
 
   const hasFinal = !running && lastPlannerText?.trim() && steps.at(-1)?.Kind === "assistant_text";
   const final = hasFinal ? steps.pop() : null;
   const status = running ? "running" : failed ? "failed" : progressStatus(lastStatus, final ? "completed" : "failed");
   const progress = { Status: status, StartedAt: startedAt, Steps: steps };
-  let content = run?.currentVisibleText ?? visible;
+  let content = run?.preview || run?.currentVisibleText || visible;
   if (!running) {
     progress.CompletedAt = updatedAt;
     content = formatDurationZh(Date.parse(updatedAt) - Date.parse(startedAt));
@@ -267,9 +307,9 @@ const replayChunks = new Map([
   ["agent_message_chunk", ["PLANNER_RESPONSE", "content"]],
 ]);
 
-function mapAcpReplayToTurns(replayEvents, { sessionId } = {}) {
+function acpSteps(events, sessionId) {
   const steps = [];
-  for (const [index, event] of replayEvents.entries()) {
+  for (const [index, event] of events.entries()) {
     const params = event.params ?? event;
     if (sessionId != null && params.sessionId != null && params.sessionId !== sessionId) continue;
     const update = params.update ?? params;
@@ -287,18 +327,27 @@ function mapAcpReplayToTurns(replayEvents, { sessionId } = {}) {
       } else {
         steps.push({ ...record, type, [field]: chunk, messageId: update.messageId });
       }
-    } else if (kind === "tool_call") {
-      steps.push({ ...record, type: "PLANNER_RESPONSE", tool_calls: [update] });
-    } else if (kind === "tool_call_update") {
+    } else if (kind === "tool_call" || kind === "tool_call_update") {
       const output = update.rawOutput ?? update.content;
-      if (output == null && update.status !== "completed" && update.status !== "failed") continue;
-      steps.push({
-        ...record, type: "GENERIC", tool_call_id: callId(update), content: toolText(output),
-        status: update.status === "failed" ? "FAILED" : "DONE",
-      });
+      const result = {
+        tool_call_id: callId(update), tool_name: update.title,
+        output: toolText(output), status: update.status ?? "DONE",
+      };
+      if (kind === "tool_call") {
+        const step = { ...record, type: "PLANNER_RESPONSE", tool_calls: [update] };
+        // ACP folds updates, including any result, into the live tool call.
+        if (output != null) step.tool_outputs = [result];
+        steps.push(step);
+      } else if (output != null || update.status === "completed" || update.status === "failed") {
+        steps.push({ ...record, type: "GENERIC", ...result });
+      }
     }
   }
-  return buildTurnsFromSteps(steps, { sessionId });
+  return steps;
+}
+
+function mapAcpReplayToTurns(replayEvents, { sessionId } = {}) {
+  return buildTurnsFromSteps(acpSteps(replayEvents, sessionId), { sessionId });
 }
 
 module.exports = {
