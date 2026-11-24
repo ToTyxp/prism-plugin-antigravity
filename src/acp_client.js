@@ -2,7 +2,7 @@
 
 const { spawn } = require("node:child_process");
 const { randomUUID } = require("node:crypto");
-const { EventEmitter } = require("node:events");
+const { EventEmitter, addAbortListener } = require("node:events");
 const { createInterface } = require("node:readline");
 const { PLUGIN_VERSION, approvalActionStyle, nowISO } = require("./contracts");
 
@@ -343,15 +343,18 @@ function createAcpClient({
     return { sessionId: requireSessionId(raw), raw };
   }
 
-  async function loadSession({ sessionId, cwd, mcpServers = [] }) {
+  async function queueLoad(params, signal) {
+    const { sessionId } = params;
     const conn = await ready();
+    if (signal?.aborted) return;
     const previous = conn.loads.get(sessionId) ?? conn.runs.get(sessionId)?.done;
     const load = (async () => {
       if (previous) await previous.catch(() => {});
+      if (signal?.aborted) return;
       if (conn.rpc.closedError) throw conn.rpc.closedError;
       const replayEvents = [];
       conn.replays.set(sessionId, replayEvents);
-      const raw = await conn.rpc.request("session/load", { sessionId, cwd, mcpServers }, {
+      const raw = await conn.rpc.request("session/load", params, {
         // End replay at the response line, even if more lines arrive in the same read.
         onSettled(error) {
           conn.replays.delete(sessionId);
@@ -366,6 +369,18 @@ function createAcpClient({
     } finally {
       if (conn.loads.get(sessionId) === load) conn.loads.delete(sessionId);
     }
+  }
+
+  async function loadSession({ sessionId, cwd, mcpServers = [], signal }) {
+    const params = { sessionId, cwd, mcpServers };
+    if (!signal) return queueLoad(params);
+    const caller = Promise.withResolvers();
+    const listener = addAbortListener(signal, () => {
+      caller.reject(new DOMException("session/load aborted", "AbortError"));
+    });
+    // A caller can leave immediately. A written load keeps its queue slot until the RPC settles.
+    if (!signal.aborted) queueLoad(params, signal).then(caller.resolve, caller.reject);
+    return caller.promise.finally(() => listener[Symbol.dispose]());
   }
 
   async function promptAsync({ sessionId, text, runId = randomUUID() }) {

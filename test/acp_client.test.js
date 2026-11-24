@@ -354,6 +354,53 @@ test("load serializes each session and isolates concurrent replays up to their r
 
 const turnTimeout = { timeout: 6000 };
 
+test("a pre-aborted load rejects before starting the child", async (t) => {
+  const { client, spawnImpl } = setup(t);
+  await assert.rejects(client.loadSession({
+    sessionId: "s1", cwd: "/history", signal: AbortSignal.abort("history closed"),
+  }), { name: "AbortError" });
+  assert.equal(spawnImpl.mock.callCount(), 0);
+});
+
+test("aborting a load queued behind a prompt skips its write and preserves the next load", turnTimeout, async (t) => {
+  const { client, spawnImpl } = setup(t);
+  const required = once(client, "approval.required");
+  const run = await client.promptAsync({ sessionId: "s1", text: "hello" });
+  const [approval] = await required;
+  const write = t.mock.method(spawnImpl.mock.calls[0].result.stdin, "write");
+  const controller = new AbortController();
+  const queued = client.loadSession({ sessionId: "s1", cwd: "/aborted", signal: controller.signal });
+  await client.listSessions(); // The prompt is still waiting when the load joins its queue.
+  controller.abort();
+  await assert.rejects(queued, { name: "AbortError" });
+  const next = client.loadSession({ sessionId: "s1", cwd: "/next" });
+  await client.resolvePermission(select(approval));
+  assert.equal((await run.done).status, "completed");
+  assert.equal((await next).raw.cwd, "/next");
+  const requests = write.mock.calls.map(({ arguments: [line] }) => JSON.parse(line));
+  const loads = requests.filter(({ method }) => method === "session/load");
+  assert.deepEqual(loads.map(({ params }) => params.cwd), ["/next"]);
+});
+
+test("aborting a written load isolates late replay up to its response before the next prompt", turnTimeout, async (t) => {
+  const { client } = setup(t, "live-during-replay");
+  const live = [];
+  client.on("session.update", (event) => live.push(event));
+  const started = once(client, "session.update");
+  const controller = new AbortController();
+  const load = client.loadSession({ sessionId: "history", cwd: "/first", signal: controller.signal });
+  assert.equal((await started)[0].sessionId, "live"); // The agent has started replay and is holding its reply.
+  controller.abort();
+  await assert.rejects(load, { name: "AbortError" });
+  const [run] = await Promise.all([
+    client.promptAsync({ sessionId: "history", text: "immediate" }),
+    client.loadSession({ sessionId: "other", cwd: "/other" }),
+  ]);
+  assert.equal((await run.done).preview, "");
+  const history = live.filter(({ sessionId }) => sessionId === "history");
+  assert.deepEqual(history.map(({ update }) => update.content.text), ["live"]);
+});
+
 test("a timed-out replay rejects its queued prompt and releases the child for restart", turnTimeout, async (t) => {
   const { client } = setup(t, "", { requestTimeoutMs: 750 });
   await Promise.all([
