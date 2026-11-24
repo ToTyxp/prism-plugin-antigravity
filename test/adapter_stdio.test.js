@@ -353,10 +353,20 @@ test("cancelling a history stream queued behind approval skips its ACP replay", 
 
 test("stdio history pages, desktop replacements, cancellation and ACP replay", async (t) => {
   const f = fixture(t);
+  const askedAt = "2026-02-01T10:00:00.000Z";
+  const calledAt = "2026-02-01T10:00:01.000Z";
+  const resultAt = "2026-02-01T10:00:02.000Z";
+  const finishedAt = "2026-02-01T10:00:03.000Z";
+  const call = { id: "read-notes", name: "read_file", args: { path: "notes.txt" } };
+  const reading = { ...planner(3, "reading notes", "RUNNING"), timestamp: calledAt, tool_calls: [call] };
+  f.append({ ...userStep(2, "latest"), timestamp: askedAt }, reading);
   const bridge = startBridge(f);
   const { rpc, history } = bridge;
   function open(stream_id, session, live) {
     return rpc("readHistoryStream", { session, request: { stream_id, limit: 2, live } });
+  }
+  function assertFields(record, expected) {
+    for (const [key, value] of Object.entries(expected)) assert.deepEqual(record[key], value, key);
   }
   assert.deepEqual(await open("desktop-history", desktop, true), { stream_id: "desktop-history" });
   await history("desktop-history", (e) => e.type === "page_end");
@@ -364,17 +374,56 @@ test("stdio history pages, desktop replacements, cancellation and ACP replay", a
   assert.deepEqual(page.map((e) => [e.type, e.turn?.turn_id, e.source]), [
     ["turn", "turn-2", "initial"], ["turn", "turn-0", "initial"], ["page_end", undefined, undefined],
   ]);
-  assert.equal(page[0].turn.messages.at(-1).status, "running");
+  for (const event of page.slice(0, 2)) {
+    assert.equal(event.operation, "append");
+    assert.equal(event.revision, 1);
+    assert.equal(event.turn.revision, 1);
+  }
+  const [question, progress] = page[0].turn.messages;
+  assertFields(question, {
+    id: "turn-2:user", role: "user", type: "text", content: "latest",
+    status: "completed", created_at: askedAt, updated_at: askedAt,
+  });
+  assertFields(progress, {
+    id: "turn-2:progress", role: "assistant", type: "progress", content: "reading notes",
+    status: "running", created_at: askedAt, updated_at: calledAt,
+  });
+  const tool = {
+    id: "turn-2:tool:read-notes:0", kind: "tool", title: "read_file", detail: '{"path":"notes.txt"}',
+    status: "running", created_at: calledAt,
+  };
+  assertFields(progress.progress, { status: "running", started_at: askedAt });
+  assertFields(progress.progress.steps.find((step) => step.kind === "tool"), tool);
   assert.equal(page[1].turn.messages.at(-1).content, "first answer");
   await rpc("subscribe", { session: desktop, subscription_id: "desktop-watch" });
   await bridge.pluginEvent("desktop-watch", "desktop.state.changed");
   const beforeWrite = bridge.events.length;
-  f.append(planner(3, "finished on desktop"));
+  f.append(
+    { ...reading, status: "DONE" },
+    { step_index: 4, type: "GENERIC", tool_call_id: call.id, tool_name: call.name, content: "file contents", timestamp: resultAt },
+    { ...planner(5, "finished on desktop"), timestamp: finishedAt },
+  );
   const replacement = await history("desktop-history", (e) => e.source === "live");
   assert.equal(replacement.operation, "replace");
   assert.equal(replacement.revision, 2);
+  assert.equal(replacement.turn.revision, 2);
   assert.equal(replacement.turn.turn_id, "turn-2");
-  assert.equal(replacement.turn.messages.at(-1).content, "finished on desktop");
+  const [sameQuestion, completed, answer] = replacement.turn.messages;
+  assert.deepEqual(sameQuestion, question);
+  assertFields(completed, {
+    id: progress.id, role: "assistant", type: "progress", content: "已处理 3s",
+    status: "completed", created_at: askedAt, updated_at: finishedAt,
+  });
+  assertFields(completed.progress, { status: "completed", started_at: askedAt, completed_at: finishedAt });
+  assertFields(completed.progress.steps.find((step) => step.kind === "tool"), { ...tool, status: "completed" });
+  assertFields(completed.progress.steps.find((step) => step.kind === "tool_result"), {
+    id: "turn-2:tool_result:read-notes:0", kind: "tool_result", title: "read_file", detail: "file contents",
+    status: "completed", created_at: resultAt,
+  });
+  assertFields(answer, {
+    id: "turn-2:assistant", role: "assistant", type: "text", content: "finished on desktop",
+    status: "completed", created_at: finishedAt, updated_at: finishedAt,
+  });
   await bridge.pluginEvent("desktop-watch", "desktop.state.changed", () => true, beforeWrite);
   assert.equal((await rpc("verifyVisibility", { session: desktop, marker: "finished on desktop" })).visible, false);
   assert.match((await rpc("verifyVisibility", { session: desktop, marker: "desktop question" })).evidence, /step_index=0/);
@@ -383,13 +432,14 @@ test("stdio history pages, desktop replacements, cancellation and ACP replay", a
   await history("witness", (e) => e.type === "page_end");
   await rpc("cancelHistoryStream", { stream_id: "desktop-history" });
   const afterCancel = bridge.events.length;
-  f.append(userStep(4, "new desktop turn"));
-  await history("witness", (e) => e.source === "live" && e.turn.turn_id === "turn-4");
+  f.append(userStep(6, "new desktop turn"));
+  await history("witness", (e) => e.source === "live" && e.turn.turn_id === "turn-6");
   await rpc("cancelHistoryStream", { stream_id: "witness" });
   assert.equal(bridge.events.slice(afterCancel).some((e) => e.payload.stream_id === "desktop-history"), false);
 
   await open("replay", { native_session_id: "other" }, false);
   const item = await history("replay", (e) => e.type === "turn");
+  assert.equal(item.turn.revision, 1);
   assert.deepEqual(item.turn.messages.map((m) => m.type), ["text", "progress", "text"]);
   assert.equal(item.turn.messages.at(-1).content, "replayed answer");
   await history("replay", (e) => e.type === "end");
