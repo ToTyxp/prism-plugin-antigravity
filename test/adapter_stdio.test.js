@@ -272,10 +272,34 @@ test("a held prompt returns a receipt and publishes live, replayed and cleared a
   await pluginEvent("late", "desktop.state.changed", cleared, beforeCrash);
   assert.equal((await rpc("waitForRun", { session })).status, "error");
   assert.equal((await rpc("readDetail", { session })).approval, null);
+  assert.deepEqual(await rpc("send", { session, message: message("disconnect", "approval then disconnect") }), crash);
   await rpc("unsubscribe", { subscription_id: "early" });
   await rpc("unsubscribe", { subscription_id: "late" });
   await bridge.close();
   assert.deepEqual(f.audit().filter((e) => e.outcome).map((e) => e.outcome.outcome), ["selected", "cancelled"]);
+});
+
+test("a rejected ACP prompt reports its reason on the wire and on retry after restart", async (t) => {
+  const f = fixture(t);
+  const one = startBridge(f);
+  const msg = message("rejected", "approval then reject");
+  const { session, receipt } = await one.rpc("startSessionWithMessage", { message: msg });
+  await one.rpc("subscribe", { session, subscription_id: "rejection" });
+  const event = await one.pluginEvent("rejection", "approval.required");
+  await one.rpc("resolveApproval", { session, approval_request_id: event.payload.approval.approval_request_id, action_id: "allow" });
+  assert.equal((await one.rpc("waitForRun", { session, run_id: receipt.native_message_id })).status, "error");
+  await one.close();
+
+  const two = startBridge(f);
+  for (const marker of [msg.prism_message_id, "then reject"]) {
+    const check = await two.rpc("verifyVisibility", { session, marker });
+    assert.deepEqual(check, { visible: false, marker, evidence: "", checked_at: check.checked_at, failure_reason: "prompt failed" });
+    assert.ok(Date.parse(check.checked_at));
+  }
+  await assert.rejects(two.rpc("send", { session, message: msg }), /prompt failed/);
+  await assert.rejects(two.rpc("startSessionWithMessage", { message: msg }), /prompt failed/);
+  await two.close();
+  assert.equal(f.audit().filter((row) => row.method === "session/prompt").length, 1);
 });
 
 test("stdio history pages, desktop replacements, cancellation and ACP replay", async (t) => {

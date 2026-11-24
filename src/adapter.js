@@ -14,6 +14,7 @@ const { createTranscriptWatcher } = require("./transcript_watcher");
 const DRAFT_TTL_MS = 120_000;
 const RECENT_RUNS_PER_SESSION = 32;
 const TRANSCRIPT_GRACE_MS = 250;
+const RPC_REQUEST_CANCELLED = -32800;
 
 function required(value, field) {
   if (typeof value !== "string" || !value.trim()) throw new Error(`${field} is required`);
@@ -149,6 +150,14 @@ function createAntigravityAdapter(options = {}) {
       if (runs.size > RECENT_RUNS_PER_SESSION) runs.delete(runs.keys().next().value);
 
       function finish(status, result) {
+        // The transport gives JSON-RPC errors numeric codes. A lost connection
+        // or a cancelled turn leaves the original submission receipt usable.
+        const error = result.error;
+        if (status !== "cancelled" && Number.isInteger(error?.code) && error.code !== RPC_REQUEST_CANCELLED) {
+          status = "error";
+          run.rejectionReason = error.message || "prompt_rejected";
+          if (run.record) persistReceipt(run, run.record);
+        }
         run.status = status;
         run.preview = result.preview || run.preview;
         run.completedAt = run.updatedAt = nowISO();
@@ -162,7 +171,7 @@ function createAntigravityAdapter(options = {}) {
       run.done = handle.done.then((result) => {
         const status = result.stopReason === "cancelled" ? "cancelled" : result.status || "completed";
         return finish(status, result);
-      }, () => finish("error", {}));
+      }, (error) => finish("error", { error }));
     }
     if (!run.completedAt) {
       run.status = handle.status ?? run.status ?? "running";
@@ -257,28 +266,39 @@ function createAntigravityAdapter(options = {}) {
     return JSON.stringify(["visibility", sid]);
   }
 
-  function storedResult(entry, sid) {
-    if (!entry?.Receipt) return undefined;
-    if (sid && entry.Session.NativeSessionID !== sid) {
-      return entry.otherSessions?.find((item) => item.Session.NativeSessionID === sid);
+  function sessionRecord(entry, sid) {
+    if (!sid || !entry?.Session || entry.Session.NativeSessionID === sid) return entry;
+    return entry?.otherSessions?.find((item) => item.Session.NativeSessionID === sid);
+  }
+
+  function submissionResult(record) {
+    const { Session, Receipt, Visibility } = record;
+    if (record.rejected) {
+      const reason = record.rejection_reason || "prompt_rejected";
+      const evidence = Visibility?.Marker && Session && transcriptEvidence(Session.NativeSessionID, Visibility.Marker);
+      if (!evidence) throw new Error(reason);
+      return {
+        Session, Receipt: { ...Receipt, Accepted: false, Visible: true, Detail: reason },
+        Visibility: visibility(Visibility.Marker, evidence),
+      };
     }
-    const { Session, Receipt, Visibility } = entry;
     return { Session, Receipt, Visibility };
   }
 
-  function acceptedRunID(sid, marker) {
-    if (typeof marker !== "string" || !marker.trim()) return "";
+  function findSubmission(sid, marker) {
+    if (typeof marker !== "string" || !marker.trim()) return;
+    const direct = sessionRecord(dedupeStore.get(marker), sid);
+    if (direct?.Receipt || direct?.rejected) return direct;
     for (const run of sessionRuns.get(sid)?.values() ?? []) {
-      if (run.messageID && (run.messageID === marker || run.text?.includes(marker))) return run.runId;
+      if (run.messageID === marker || run.record?.Visibility.Marker.includes(marker)) {
+        return sessionRecord(dedupeStore.get(run.messageID), sid) ?? run.record;
+      }
     }
-    const direct = storedResult(dedupeStore.get(marker), sid);
-    if (direct) return direct.Receipt.NativeMessageID;
     const ids = dedupeStore.get(visibilityIndex(sid))?.messageIDs ?? [];
     for (const id of ids) {
-      const saved = storedResult(dedupeStore.get(id), sid);
-      if (saved?.Visibility.Marker.includes(marker)) return saved.Receipt.NativeMessageID;
+      const saved = sessionRecord(dedupeStore.get(id), sid);
+      if (saved?.Visibility?.Marker.includes(marker)) return saved;
     }
-    return "";
   }
 
   function transcriptEvidence(sid, marker) {
@@ -289,17 +309,20 @@ function createAntigravityAdapter(options = {}) {
     return runId ? `Antigravity ACP accepted prompt ${runId} for session ${sid}` : "";
   }
 
-  function visibility(marker, evidence) {
+  function visibility(marker, evidence, failureReason = "marker not found in transcript or accepted prompts") {
     return {
       Visible: Boolean(evidence), Marker: marker, Evidence: evidence, CheckedAt: nowISO(),
-      FailureReason: evidence ? "" : "marker not found in transcript or accepted prompts",
+      FailureReason: evidence ? "" : failureReason,
     };
   }
 
   function verifyVisibility(session, marker) {
     const sid = sessionID(session);
-    const evidence = transcriptEvidence(sid, marker) || acceptanceEvidence(sid, acceptedRunID(sid, marker));
-    return visibility(marker, evidence);
+    const evidence = transcriptEvidence(sid, marker);
+    if (evidence) return visibility(marker, evidence);
+    const record = findSubmission(sid, marker);
+    if (record?.rejected) return visibility(marker, "", record.rejection_reason || "prompt_rejected");
+    return visibility(marker, acceptanceEvidence(sid, record?.Receipt?.NativeMessageID));
   }
 
   async function waitForTranscript(sid, marker) {
@@ -312,14 +335,23 @@ function createAntigravityAdapter(options = {}) {
     return "";
   }
 
-  function persistResult(id, result) {
+  function persistReceipt(run, record) {
+    const id = run.messageID;
+    if (run.rejectionReason) {
+      record = {
+        ...record, rejected: true, rejection_reason: run.rejectionReason, accepted: false, visible: false,
+        Receipt: { ...record.Receipt, Accepted: false, Visible: false, Detail: run.rejectionReason },
+        Visibility: visibility(record.Visibility.Marker, "", run.rejectionReason),
+      };
+    }
+    run.record = record;
     const prior = dedupeStore.get(id);
-    const sid = result.Session.NativeSessionID;
+    const sid = run.sessionId;
     if (prior?.Receipt && prior.Session.NativeSessionID !== sid) {
       const others = (prior.otherSessions ?? []).filter((item) => item.Session.NativeSessionID !== sid);
-      dedupeStore.set(id, { ...prior, otherSessions: [...others, result] });
+      dedupeStore.set(id, { otherSessions: [...others, { ...sessionRecord(prior, sid), ...record }] });
     } else {
-      dedupeStore.set(id, { ...prior, ...result });
+      dedupeStore.set(id, record);
     }
   }
 
@@ -347,15 +379,15 @@ function createAntigravityAdapter(options = {}) {
     return loading;
   }
 
-  async function deliver(session, cwd, message, id, prior) {
+  async function deliver(session, cwd, message, id) {
     ensureOpen();
     if (!session) {
       const { sessionId } = await acpClient.newSession({ cwd });
       session = nativeSession(sessionId, cwd);
       loadedSessions.set(sessionId, Promise.resolve());
       metadata.set(sessionId, { title: sessionId, cwd, updatedAt: nowISO() });
-      // A rejected submission can retry on the session already allocated for it.
-      dedupeStore.set(id, { ...prior, Session: session });
+      // A failure before submission can reuse the allocated session.
+      dedupeStore.set(id, { Session: session });
     }
     const sid = sessionID(session);
     let run = Array.from(sessionRuns.get(sid)?.values() ?? []).find((item) => item.messageID === id);
@@ -366,7 +398,6 @@ function createAntigravityAdapter(options = {}) {
       const handle = await acpClient.promptAsync({ sessionId: sid, text: message.Text, runId: randomUUID() });
       run = trackRun(handle);
       run.messageID = id;
-      run.text = message.Text;
       transcriptWatcher.notifyLiveUpdate(sid);
     }
     const marker = message.Text?.trim() ? message.Text : id;
@@ -380,16 +411,15 @@ function createAntigravityAdapter(options = {}) {
       Visibility: visibility(marker, evidence || acceptanceEvidence(sid, run.runId)),
     };
     // A restart during the transcript flush window must reuse the accepted prompt.
-    persistResult(id, result);
+    persistReceipt(run, result);
     indexMessage(sid, id);
     if (!evidence && existsSync(config.transcriptPath(sid))) {
       evidence = await waitForTranscript(sid, marker);
-      if (evidence) {
-        result.Visibility = visibility(marker, evidence);
-        persistResult(id, result);
+      if (evidence && !run.rejectionReason) {
+        persistReceipt(run, { ...result, Visibility: visibility(marker, evidence) });
       }
     }
-    return result;
+    return submissionResult(run.record);
   }
 
   async function submit(session, cwd, message) {
@@ -402,13 +432,14 @@ function createAntigravityAdapter(options = {}) {
       if (!session || result.Session.NativeSessionID === session.NativeSessionID) return result;
       return submit(session, cwd, message);
     }
-    const saved = storedResult(prior, session?.NativeSessionID);
-    if (saved) {
-      indexMessage(saved.Session.NativeSessionID, id);
-      return saved;
+    const saved = sessionRecord(prior, session?.NativeSessionID);
+    if (saved?.Receipt || saved?.rejected) {
+      const result = submissionResult(saved);
+      indexMessage(result.Session.NativeSessionID, id);
+      return result;
     }
     if (message.Text != null && typeof message.Text !== "string") throw new Error("Message.Text must be a string");
-    const operation = deliver(session || prior?.Session, cwd, message, id, prior)
+    const operation = deliver(session || prior?.Session, cwd, message, id)
       .finally(() => submissions.delete(id));
     submissions.set(id, operation);
     return operation;

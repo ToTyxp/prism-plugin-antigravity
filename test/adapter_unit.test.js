@@ -6,7 +6,10 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
+const { createAcpClient } = require("../src/acp_client");
 const { createAntigravityAdapter } = require("../src/adapter");
+const { resolveConfig } = require("../src/config");
+const { createDedupeStore } = require("../src/dedupe_store");
 
 const root = path.resolve(__dirname, "..");
 const timeoutMs = 15000;
@@ -43,6 +46,7 @@ function mockAgy() {
         reply(turn.id, { stopReason: "cancelled" });
       } else {
         assert.deepEqual(result.outcome, { outcome: "selected", optionId: "allow" });
+        if (turn.rejectPrompt) return write({ id: turn.id, error: { code: -32001, message: "prompt failed" } });
         chunk(turn.sid, "agent_message_chunk", "done");
         reply(turn.id, { stopReason: "end_turn" });
       }
@@ -84,7 +88,7 @@ function mockAgy() {
         if (!text.startsWith("approval")) return reply(id, { stopReason: "end_turn" });
         chunk(sid, "agent_message_chunk", "preview ");
         const permissionId = "permission-" + id;
-        pending.set(permissionId, { id, sid, disconnect: text === "approval then disconnect" });
+        pending.set(permissionId, { id, sid, disconnect: text === "approval then disconnect", rejectPrompt: text === "approval then reject" });
         return write({ id: permissionId, method: "session/request_permission", params: {
           sessionId: sid, toolCall: { toolCallId: "tool", title: "Inspect file" },
           options: [{ optionId: "allow", name: "Allow once", kind: "allow_once" }],
@@ -144,6 +148,17 @@ function fixture(t) {
 // The stdio suite uses the same ACP executable and transcript fixture.
 module.exports = { fixture, planner, root, timeoutMs, userStep };
 
+function startAdapter(f, options = {}) {
+  const adapter = createAntigravityAdapter({ env: f.env, childEnv: f.env, ...options });
+  f.cleanup.push(adapter.close);
+  return adapter;
+}
+
+function fixtureClient(f) {
+  const config = resolveConfig(f.env);
+  return createAcpClient({ bin: f.bin, args: config.buildAcpArgs(), env: f.env, cwd: f.dir });
+}
+
 if (require.main === module) {
   test("SDK methods work unbound, read only live approvals and release subscriptions on abort or close", { timeout: timeoutMs * 2 }, async (t) => {
     const f = fixture(t);
@@ -199,7 +214,88 @@ if (require.main === module) {
 
     await adapter.interrupt(session);
     assert.equal((await adapter.waitForRun(session, current.NativeMessageID)).Status, "cancelled");
+    assert.deepEqual(await adapter.send(session, { PrismMessageID: "new" }), current);
     assert.equal(f.audit().filter((row) => row.method === "session/cancel").length, 1);
+  });
+
+  test("a rejected prompt revokes acceptance across retries, visibility checks and restart", async (t) => {
+    const f = fixture(t);
+    const config = resolveConfig(f.env);
+    const store = createDedupeStore({ filePath: config.dedupeFilePath });
+    const adapter = startAdapter(f);
+    const Message = { PrismMessageID: "refused", Text: "approval then reject" };
+    const { Session, Receipt } = await adapter.startSessionWithMessage({ Message });
+    assert.equal(Receipt.Accepted, true);
+    await adapter.listSessions();
+    await adapter.resolveApproval({ ApprovalRequestID: adapter.readDetail(Session).approval.approval_request_id, ActionID: "allow" });
+    assert.equal((await adapter.waitForRun(Session, Receipt.NativeMessageID)).Status, "error");
+    const record = store.get(Message.PrismMessageID);
+    assert.equal(record.rejected, true);
+    assert.equal(record.rejection_reason, "prompt failed");
+    assert.equal(record.accepted, false);
+    assert.equal(record.visible, false);
+    assert.equal(record.Receipt.Accepted, false);
+    assert.equal(record.Receipt.Visible, false);
+    assert.equal(record.Receipt.NativeMessageID, Receipt.NativeMessageID);
+    assert.deepEqual(record.Session, Session);
+
+    const independent = { NativeSessionID: "other" };
+    const otherReceipt = await adapter.send(independent, { ...Message, Text: "ordinary turn" });
+    for (const instance of [adapter, startAdapter(f)]) {
+      for (const marker of [Message.PrismMessageID, "then reject"]) {
+        const check = instance.verifyVisibility(Session, marker);
+        assert.ok(Date.parse(check.CheckedAt));
+        assert.deepEqual(check, { Visible: false, Marker: marker, Evidence: "", CheckedAt: check.CheckedAt, FailureReason: "prompt failed" });
+      }
+      const reason = { message: "prompt failed" };
+      await assert.rejects(instance.send(Session, Message), reason);
+      await assert.rejects(instance.startSessionWithMessage({ Message }), reason);
+      instance.openDraft({ DraftID: "retry" });
+      await assert.rejects(instance.startDraftWithMessage({ DraftID: "retry", Message }), reason);
+      assert.deepEqual(await instance.send(independent, Message), otherReceipt);
+      assert.equal(instance.verifyVisibility(independent, Message.PrismMessageID).Visible, true);
+    }
+    assert.equal(f.audit().filter((e) => e.method === "session/prompt").length, 2);
+    const file = config.transcriptPath(Session.NativeSessionID);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify(userStep(0, Message.Text)) + "\n");
+    assert.match(adapter.verifyVisibility(Session, Message.Text).Evidence, /transcript\.jsonl step_index=0/);
+    const onDisk = await adapter.startSessionWithMessage({ Message });
+    assert.equal(onDisk.Receipt.Accepted, false);
+    assert.equal(onDisk.Receipt.Visible, true);
+    assert.match(onDisk.Visibility.Evidence, /transcript\.jsonl step_index=0/);
+  });
+
+  test("an explicit prompt error settled before the write acknowledgement survives receipt creation", async (t) => {
+    const f = fixture(t);
+    const acpClient = fixtureClient(f);
+    const adapter = startAdapter(f, { acpClient });
+    const error = { code: -32602, message: "unsupported prompt" };
+    t.mock.method(acpClient, "promptAsync", async ({ sessionId, runId }) => {
+      const handle = { sessionId, runId, done: Promise.resolve({ error }) };
+      acpClient.emit("run.started", handle);
+      return handle;
+    });
+    const session = { NativeSessionID: "other" };
+    const msg = { PrismMessageID: "early", Text: "invalid content" };
+    await assert.rejects(adapter.send(session, msg), { message: error.message });
+    assert.equal((await adapter.waitForRun(session)).Status, "error");
+    assert.equal(adapter.verifyVisibility(session, msg.Text).FailureReason, error.message);
+    await assert.rejects(adapter.send(session, msg), { message: error.message });
+    assert.equal(acpClient.promptAsync.mock.callCount(), 1);
+  });
+
+  test("a disconnect after the prompt write preserves the receipt for retry", async (t) => {
+    const f = fixture(t);
+    const adapter = startAdapter(f);
+    const Message = { PrismMessageID: "lost", Text: "approval then disconnect" };
+    const started = await adapter.startSessionWithMessage({ Message });
+    await assert.rejects(adapter.listSessions(), /ACP disconnected/);
+    assert.equal((await adapter.waitForRun(started.Session)).Status, "error");
+    const restarted = startAdapter(f);
+    assert.deepEqual(await restarted.startSessionWithMessage({ Message }), started);
+    assert.match(restarted.verifyVisibility(started.Session, Message.Text).Evidence, /ACP accepted/);
+    assert.equal(f.audit().filter((e) => e.method === "session/prompt").length, 1);
   });
 
   test("drafts expire after two minutes and rejected draft starts can be retried", async (t) => {
