@@ -1,10 +1,12 @@
 "use strict";
 
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
 const { parseBoolEnv, resolveConfig } = require("../src/config");
+const { createDedupeStore } = require("../src/dedupe_store");
 
 test("default ACP arguments and transcripts use the Antigravity app data directory", () => {
   const config = resolveConfig({}, { existsSync: () => false });
@@ -110,4 +112,112 @@ test("both transcript paths reject empty IDs and path traversal", () => {
     assert.throws(() => config.transcriptPath(id), /sessionId/);
     assert.throws(() => config.transcriptFullPath(id), /sessionId/);
   }
+});
+
+function tempDedupeFile(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "prism-dedupe-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return path.join(dir, "state", "message-dedupe.json");
+}
+
+test("dedupe records survive reopening and have independent nested data", (t) => {
+  const filePath = tempDedupeFile(t);
+  const store = createDedupeStore({ filePath });
+  assert.equal(store.size(), 0);
+  assert.equal(store.has("toString"), false);
+  assert.equal(store.get("missing"), null);
+
+  const record = { session_id: "s1", result: { accepted: true } };
+  store.set("__proto__", record);
+  const saved = store.get("__proto__");
+  assert.equal(new Date(saved.created_at).toISOString(), saved.created_at);
+  const expected = { session_id: "s1", result: { accepted: true }, created_at: saved.created_at };
+  record.result.accepted = false;
+  saved.result.accepted = false;
+  assert.deepEqual(store.get("__proto__"), expected);
+
+  const reopened = createDedupeStore({ filePath });
+  assert.equal(reopened.size(), 1);
+  assert.equal(reopened.has("__proto__"), true);
+  assert.deepEqual(reopened.get("__proto__"), expected);
+});
+
+test("dedupe rejects empty and non-string message IDs", (t) => {
+  const store = createDedupeStore({ filePath: tempDedupeFile(t) });
+  for (const id of [undefined, null, 7, "", "  "]) {
+    assert.throws(() => store.set(id, {}), /prismMessageId/);
+  }
+  assert.equal(store.size(), 0);
+});
+
+test("dedupe evicts the oldest creation time and persists the bounded map", (t) => {
+  const filePath = tempDedupeFile(t);
+  const store = createDedupeStore({ filePath, maxEntries: 2 });
+  store.set("middle", { created_at: "2025-01-02T00:00:00Z" });
+  store.set("oldest", { created_at: "2025-01-01T00:00:00Z" });
+  const newest = { created_at: "2025-01-03T00:00:00Z" };
+  store.set("newest", newest);
+  assert.equal(store.size(), 2);
+  assert.equal(store.has("oldest"), false);
+  assert.equal(store.has("middle"), true);
+  assert.deepEqual(store.get("newest"), newest);
+  assert.equal(createDedupeStore({ filePath }).has("oldest"), false);
+
+  const smaller = createDedupeStore({ filePath, maxEntries: 1 });
+  assert.equal(smaller.size(), 1);
+  assert.deepEqual(smaller.get("newest"), newest);
+  assert.equal(createDedupeStore({ filePath }).size(), 1);
+});
+
+test("a corrupt dedupe file recovers on set and clear persists across restarts", (t) => {
+  const filePath = tempDedupeFile(t);
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  fs.writeFileSync(filePath, '{"incomplete":');
+  const store = createDedupeStore({ filePath });
+  assert.equal(store.size(), 0);
+  store.set("fresh", { session_id: "s2" });
+  const reopened = createDedupeStore({ filePath });
+  assert.deepEqual(reopened.get("fresh"), store.get("fresh"));
+  reopened.clear();
+  assert.equal(reopened.size(), 0);
+  assert.deepEqual(JSON.parse(fs.readFileSync(filePath, "utf8")), {});
+  assert.equal(createDedupeStore({ filePath }).get("fresh"), null);
+});
+
+test("a malformed entry cannot mark a message as seen or discard a valid neighbor", (t) => {
+  const filePath = tempDedupeFile(t);
+  const valid = { session_id: "s1", created_at: "2025-01-01T00:00:00Z" };
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  fs.writeFileSync(filePath, JSON.stringify({ valid, damaged: null }));
+  const store = createDedupeStore({ filePath });
+  assert.equal(store.has("damaged"), false);
+  assert.deepEqual(store.get("valid"), valid);
+});
+
+test("a failed atomic rename preserves the previous record on disk and in memory", (t) => {
+  const filePath = tempDedupeFile(t);
+  const store = createDedupeStore({ filePath, maxEntries: 1 });
+  const prior = { created_at: "2025-01-01T00:00:00Z" };
+  const pending = { created_at: "2025-01-02T00:00:00Z" };
+  store.set("prior", prior);
+
+  const failure = new Error("Simulated rename failure");
+  const rename = t.mock.method(fs, "renameSync", (source, destination) => {
+    assert.equal(destination, filePath);
+    const prefix = `${filePath}.${process.pid}.`;
+    assert.ok(source.startsWith(prefix));
+    assert.match(source.slice(prefix.length), /^[\da-f-]{36}\.tmp$/);
+    assert.deepEqual(JSON.parse(fs.readFileSync(source, "utf8")), { pending });
+    assert.deepEqual(JSON.parse(fs.readFileSync(filePath, "utf8")), { prior });
+    throw failure;
+  });
+  assert.throws(() => store.set("pending", pending), (error) => error === failure);
+  assert.deepEqual(fs.readdirSync(path.dirname(filePath)), [path.basename(filePath)]);
+  assert.deepEqual(createDedupeStore({ filePath }).get("prior"), prior);
+  assert.deepEqual(store.get("prior"), prior);
+  assert.equal(store.has("pending"), false);
+
+  rename.mock.restore();
+  store.set("pending", pending);
+  assert.deepEqual(createDedupeStore({ filePath }).get("pending"), pending);
 });
