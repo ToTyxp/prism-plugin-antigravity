@@ -221,6 +221,16 @@ test("a failed empty response keeps earlier assistant text and tool output in pr
   ]);
 });
 
+test("adding detail to an earlier native row preserves later progress step IDs", () => {
+  const anchor = user(0, "request");
+  const early = planner(1, "");
+  const later = { ...planner(3, "later text"), thinking: "later thought" };
+  const final = planner(4, "final answer");
+  const ids = (first) => buildTurnsFromSteps([anchor, first, later, final])[0].messages[1].Progress.Steps
+    .filter((step) => step.Detail.startsWith("later")).map((step) => step.ID);
+  assert.deepEqual(ids({ ...early, thinking: "early thought", content: "early text" }), ids(early));
+});
+
 test("tool arguments are compact and large thoughts and tool results are bounded", () => {
   const longText = "x".repeat(10_000);
   const [turn] = buildTurnsFromSteps([
@@ -252,7 +262,7 @@ test("a new ACP run stays off completed history until its user anchor arrives", 
     steps: [chunk("agent_thought_chunk", "checking"), {
       sessionUpdate: "tool_call", toolCallId: "c1", title: "read", status: "completed",
       rawInput: { path: "a" }, rawOutput: "contents",
-    }],
+    }, chunk("agent_thought_chunk", "checking")],
   };
   const project = (steps, run) => buildTurnsFromSteps(steps, { sessionId: "s", activeRun: run });
   const initial = project(previous);
@@ -270,6 +280,7 @@ test("a new ACP run stays off completed history until its user anchor arrives", 
   assert.deepEqual(live.messages[1].Progress.Steps.map((s) => [s.Kind, s.CallID, s.Title, s.Detail, s.Status]), [
     ["status", undefined, "Thinking", "checking", "running"],
     ["tool", "c1", "read", '{"path":"a"}', "completed"], ["tool_result", "c1", "read", "contents", "completed"],
+    ["status", undefined, "Thinking", "checking", "running"],
   ]);
   const earlyAnchor = { ...anchor, timestamp: "2026-01-01T10:00:59Z" };
   assert.equal(project([...previous, earlyAnchor], activeRun)[1].messages[1].Content, "live preview");
@@ -277,7 +288,7 @@ test("a new ACP run stays off completed history until its user anchor arrives", 
   entries.push({ ...planner(3, "disk preview", "RUNNING"), thinking: "checking", tool_calls: [{ id: "c1", name: "read" }] });
   const progress = project(entries, activeRun)[1].messages[1];
   assert.equal(progress.Content, "live preview");
-  assert.deepEqual(progress.Progress.Steps.map((step) => step.Kind), ["status", "assistant_text", "tool", "tool_result"]);
+  assert.deepEqual(progress.Progress.Steps.map((step) => step.Kind), ["status", "assistant_text", "tool", "tool_result", "status"]);
   assert.equal(progress.Progress.Steps[2].Detail, '{"path":"a"}');
   assert.equal(project(entries, { ...activeRun, preview: "" })[1].messages[1].Content, "legacy preview");
   assert.equal(project(entries, { ...activeRun, preview: "", currentVisibleText: "" })[1].messages[1].Content, "disk preview");

@@ -187,12 +187,12 @@ function collectProgress(replies, turnId, startedAt, live = false) {
   const ordinals = new Map();
   let visible = "";
   let lastPlannerText;
-  for (const reply of replies) {
+  for (const [position, reply] of replies.entries()) {
     const status = progressStatus(reply.status, live ? "running" : "completed");
     const createdAt = stepTime(reply) || stepTime(reply, true) || startedAt;
+    const slot = (live ? "live:" : "") + "step:" + (reply.step_index ?? position);
     function add(fields) {
-      // ACP chunks and transcript rows can pack the same logical steps differently.
-      const key = fields.CallID ? fields.Kind + ":" + fields.CallID : (live ? "live:" : "") + fields.Kind;
+      const key = fields.CallID ? fields.Kind + ":" + fields.CallID : slot + ":" + fields.Kind;
       const ordinal = ordinals.get(key) ?? 0;
       ordinals.set(key, ordinal + 1);
       const ID = `${turnId}:${key}:${ordinal}`;
@@ -235,9 +235,9 @@ function mergeLiveSteps(steps, run, turnId, startedAt) {
   const liveReplies = acpSteps(run.steps, run.sessionId);
   const live = collectProgress(liveReplies, turnId, startedAt, true);
   const key = (step) => step.Kind + ":" + (step.CallID ?? step.Detail);
-  const onDisk = new Map(steps.map((step) => [key(step), step]));
+  const onDisk = Map.groupBy(steps.toReversed(), key);
   for (const step of live.steps) {
-    const match = onDisk.get(key(step));
+    const match = onDisk.get(key(step))?.pop();
     if (!match) {
       steps.push(step);
     } else if (step.CallID) {
@@ -251,7 +251,7 @@ function mergeLiveSteps(steps, run, turnId, startedAt) {
 function projectTurn({ index, anchor, replies }, sessionId, activeRun, resolveIdentity) {
   const native = { turn_id: `turn-${index}`, order_key: String(index).padStart(10, "0") };
   const prompt = userText(anchor);
-  const { turn_id, order_key } = resolveIdentity?.(native, prompt) ?? native;
+  const { turn_id, order_key, bindSteps } = resolveIdentity?.(native, prompt) ?? native;
   const last = replies.at(-1) ?? anchor;
   const lastStatus = String(last.status ?? "").toUpperCase();
   const run = matchingRun(activeRun, sessionId, turn_id, anchor, replies.at(-1));
@@ -267,11 +267,12 @@ function projectTurn({ index, anchor, replies }, sessionId, activeRun, resolveId
   const running = runningSteps.has(lastStatus) || activeStates.has(runStatus);
   const failed = failedStates.has(lastStatus) || failedStates.has(runStatus);
   const { steps, visible, lastPlannerText } = collectProgress(replies, turn_id, startedAt);
-  if (run && running) mergeLiveSteps(steps, run, turn_id, startedAt);
   if (!running && !failed && lastPlannerText === undefined && !steps.length) return turn;
 
   const hasFinal = !running && lastPlannerText?.trim() && steps.at(-1)?.Kind === "assistant_text";
   const final = hasFinal ? steps.pop() : null;
+  bindSteps?.(steps);
+  if (run && running) mergeLiveSteps(steps, run, turn_id, startedAt);
   const status = running ? "running" : failed ? "failed" : progressStatus(lastStatus, final ? "completed" : "failed");
   const progress = { Status: status, StartedAt: startedAt, Steps: steps };
   let content = run?.preview || run?.currentVisibleText || visible;

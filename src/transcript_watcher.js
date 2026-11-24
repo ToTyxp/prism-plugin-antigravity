@@ -77,9 +77,40 @@ function captureSnapshot(read, pending) {
   }
 }
 
+function replayIdentity(turn) {
+  const { turn_id, order_key } = turn;
+  const published = turn.messages.find((message) => message.Type === "progress")?.Progress?.Steps;
+  if (!published?.length) return { turn_id, order_key };
+
+  // ACP can spread one planner row over several chunks. Bind its published
+  // step IDs in order, then keep each binding on later edits to that native row.
+  const key = (step) => step.CallID && step.CallID !== step.ID ? step.Kind + ":" + step.CallID : step.Kind;
+  const available = new Map();
+  const reserved = new Set();
+  for (const step of published.toReversed()) {
+    const kind = key(step);
+    if (!available.has(kind)) available.set(kind, []);
+    available.get(kind).push(step.ID);
+    reserved.add(step.ID);
+  }
+  const bound = new Map();
+  function bindSteps(steps) {
+    for (const step of steps) {
+      const nativeId = step.ID;
+      if (!bound.has(nativeId)) {
+        const publishedId = available.get(key(step))?.pop();
+        bound.set(nativeId, publishedId ?? (reserved.has(nativeId) ? nativeId + ":transcript" : nativeId));
+      }
+      step.ID = bound.get(nativeId);
+      if (step.CallID === nativeId) step.CallID = step.ID;
+    }
+  }
+  return { turn_id, order_key, bindSteps };
+}
+
 function replayIdentities(replay) {
   const byPrompt = new Map();
-  const identities = replay.map(({ turn_id, order_key }) => ({ turn_id, order_key }));
+  const identities = replay.map(replayIdentity);
   const replayIds = new Set();
   const orderKeys = new Set();
   for (let i = replay.length - 1; i >= 0; i--) {
