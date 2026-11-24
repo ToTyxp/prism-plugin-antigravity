@@ -4,7 +4,7 @@ import contracts from "../src/contracts.js";
 
 const manifestURL = new URL("../pluginbridge-plugin.yaml", import.meta.url);
 const schemaURL = new URL("../conformance/manifest.schema.json", import.meta.url);
-const { buildCapability, PROTOCOL_VERSION } = contracts;
+const { buildCapability } = contracts;
 
 class InvalidManifest extends Error {}
 
@@ -41,9 +41,14 @@ function flowItems(source) {
 }
 
 function pair(map, source) {
-  const match = /^([\w.-]+):(?:\s+(.*)|$)/u.exec(source);
+  const quoted = source.startsWith('"') || source.startsWith("'");
+  const match = quoted
+    ? /^("(?:\\.|[^"\\])*"|'(?:''|[^'])*')\s*:\s*(.*)$/u.exec(source)
+    : /^(.+?):(?:\s+(.*)|$)/u.exec(source);
   if (!match) throw new Error("expected a mapping key followed by a colon");
-  const [, key, value] = match;
+  const [, rawKey, value] = match;
+  const key = quoted ? scalar(rawKey) : rawKey.trimEnd();
+  if (!quoted && /^(?:[-?:](?:\s|$)|[\[\]{},#&*!|>%@\x60])/u.test(key)) throw new Error("invalid plain mapping key " + key);
   if (Object.hasOwn(map, key)) throw new Error("duplicate key " + key);
   map[key] = value ? scalar(value.trim()) : null;
   return value ? null : key;
@@ -104,11 +109,54 @@ export function parseManifest(source) {
   return root;
 }
 
-const nonempty = { type: "string", minLength: 1 };
-const version = { type: "string", pattern: "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(?:-[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?$" };
-function object(properties) {
-  return { type: "object", properties, required: Object.keys(properties), additionalProperties: false };
+function closedObject(properties, required = []) {
+  return { type: "object", properties, required, additionalProperties: false };
 }
+
+function fields(names, schema) {
+  return Object.fromEntries(names.map((name) => [name, schema]));
+}
+
+// prism-rokid/prism-plugin-sdk d98a759, conformance/manifest.schema.json.
+// The published SDK omits the schema, so the same rules ship with the CLI.
+const version = { type: "string", pattern: "^[0-9]+\\.[0-9]+\\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?$" };
+const iconURL = { type: "string", maxLength: 1024, pattern: "^https://[^\\s/@?#]+(?:[/?#][^\\s]*)?$" };
+const text = { type: "string", maxLength: 4096 };
+const modeName = { type: "string", minLength: 1, maxLength: 128 };
+const modes = { type: "array", uniqueItems: true, items: modeName };
+const controls = closedObject(fields(["model", "reasoning", "permission"], { enum: ["stable", "interactive"] }));
+const operations = closedObject(fields(["rename", "pin", "archive", "delete"], { enum: ["direct", "menu", "unsupported"] }));
+const capabilityNames = [
+  "native_visible_input", "native_visible_output", "can_attach_session", "can_start_session_with_message",
+  "can_open_draft", "can_list_sessions", "can_read_history", "can_interrupt", "can_approval",
+  "can_forward_sync", "can_reverse_sync", "can_plugin_wide_watch", "can_wait_run", "can_read_status",
+  "can_control_session", "can_open_managed_terminal",
+];
+const manifestSchema = closedObject({
+  schema_version: { const: 1 },
+  plugin_protocol_version: { const: "4" },
+  id: { type: "string", pattern: "^[a-z][a-z0-9._-]{0,127}$" },
+  display_name: { type: "string", minLength: 1, maxLength: 256 },
+  description: text,
+  version,
+  min_hub_version: version,
+  icon_url: iconURL,
+  icon_svg_url: iconURL,
+  integration_mode: { enum: ["protocol-native", "desktop-automation"] },
+  transport: { enum: ["process", "stdio"] },
+  command: { type: "array", minItems: 1, items: { type: "string", minLength: 1, maxLength: 4096 } },
+  socket_path: text,
+  endpoint: text,
+  mode: modeName,
+  runtime_modes: modes,
+  managed_terminal_modes: modes,
+  default_runtime_mode: modeName,
+  runtime_controls: { type: "object", additionalProperties: controls },
+  runtime_operations: { type: "object", additionalProperties: operations },
+  managed_launch: { type: "boolean" },
+  runtime_dependencies: closedObject({ node: { type: "string", minLength: 1, maxLength: 128 } }),
+  capabilities: closedObject(fields(capabilityNames, { type: "boolean" })),
+}, ["id", "display_name", "version", "integration_mode", "transport", "command", "capabilities"]);
 
 const capability = buildCapability({ available: true });
 const capabilityFields = Object.entries(capability).filter(([key, value]) => typeof value === "boolean" && key !== "Available");
@@ -116,20 +164,7 @@ const expectedFlags = Object.fromEntries(capabilityFields.map(([key, value]) => 
   key.replace(/([a-z0-9])([A-Z])/gu, "$1_$2").replace(/([A-Z])([A-Z][a-z])/gu, "$1_$2").toLowerCase(), { const: value },
 ]));
 
-// The SDK npm distribution omits its conformance directory. Keep the concrete
-// Antigravity contract here so normal installations can validate offline too.
-const operations = Object.fromEntries(["rename", "pin", "archive", "delete"].map((key) => [key, { const: "unsupported" }]));
-const pluginSchema = object({
-  id: { type: "string", pattern: "^[a-z][a-z0-9._-]*$", const: capability.PluginID },
-  schema_version: { const: 1 }, plugin_protocol_version: { const: PROTOCOL_VERSION },
-  display_name: nonempty, description: nonempty, version, min_hub_version: version,
-  integration_mode: { const: capability.IntegrationMode }, transport: { const: "process" },
-  runtime_modes: { type: "array", minItems: 1, uniqueItems: true, items: { const: "acp" } },
-  default_runtime_mode: { const: "acp" }, runtime_controls: object({ acp: object({}) }),
-  runtime_operations: object({ acp: object(operations) }), managed_launch: { const: false },
-  runtime_dependencies: object({ node: { const: ">=22.0.0 <23.0.0" } }),
-  command: { type: "array", minItems: 1, items: nonempty }, capabilities: object(expectedFlags),
-});
+const probeFlags = closedObject(expectedFlags, Object.keys(expectedFlags));
 
 const supportedKeywords = new Set([
   "$schema", "$id", "$ref", "$defs", "definitions", "$comment", "title", "description", "examples", "default",
@@ -226,20 +261,16 @@ function validate(value, schema, path, root = schema) {
 }
 
 export function validateManifest(manifest) {
-  let official;
+  validate(manifest, manifestSchema, "manifest");
   try {
-    official = JSON.parse(readFileSync(schemaURL, "utf8"));
+    const official = JSON.parse(readFileSync(schemaURL, "utf8"));
+    validate(manifest, official, "manifest");
   } catch (error) {
     if (error.code !== "ENOENT") throw error;
   }
-  if (official === undefined) {
-    validate(manifest, pluginSchema, "manifest");
-    return;
-  }
-  validate(manifest, official, "manifest");
-  for (const key of ["id", "integration_mode", "capabilities"]) {
-    validate(manifest[key], pluginSchema.properties[key], "manifest." + key);
-  }
+  validate(manifest.id, { const: capability.PluginID }, "manifest.id");
+  validate(manifest.integration_mode, { const: capability.IntegrationMode }, "manifest.integration_mode");
+  validate(manifest.capabilities, probeFlags, "manifest.capabilities");
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

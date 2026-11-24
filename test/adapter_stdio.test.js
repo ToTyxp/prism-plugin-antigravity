@@ -537,12 +537,92 @@ test("manifest validator checks nested rules, unknown fields, scalar types and e
     const copy = parseManifest(source);
     copy.capabilities[flag] = !copy.capabilities[flag];
     assert.throws(() => validateManifest(copy), new RegExp(flag));
+    delete copy.capabilities[flag];
+    assert.throws(() => validateManifest(copy), new RegExp(flag));
   }
   assert.throws(() => validateManifest(parseManifest(source + "typo: true\n")), /typo/);
   assert.throws(() => validateManifest(parseManifest(source + "  unexpected_capability: true\n")), /unexpected_capability/);
   assert.throws(() => parseManifest(source + "id: other\n"), /duplicate key/);
   const flow = parseManifest("command: ['a,b', \"two # still quoted\", unquoted] # comment\n");
   assert.deepEqual(flow.command, ["a,b", "two # still quoted", "unquoted"]);
+});
+
+test("d98a759 accepts the seven required fields and the published optional runtime settings", async () => {
+  const { parseManifest, validateManifest } = await import("../scripts/validate-manifest.mjs");
+  const manifest = parseManifest(fs.readFileSync(path.join(root, "pluginbridge-plugin.yaml"), "utf8"));
+  const required = ["id", "display_name", "version", "integration_mode", "transport", "command", "capabilities"];
+  const minimal = Object.fromEntries(required.map((key) => [key, manifest[key]]));
+  validateManifest(minimal);
+  for (const key of required) {
+    const copy = { ...minimal };
+    delete copy[key];
+    assert.throws(() => validateManifest(copy), new RegExp("manifest\\." + key + ": required"));
+  }
+
+  const mode = "m".repeat(128);
+  const text = "x".repeat(4096);
+  const icon = "https://icons.example/".padEnd(1024, "a");
+  validateManifest({
+    ...minimal,
+    schema_version: 1, plugin_protocol_version: "4", display_name: "🧭".repeat(256), description: text,
+    version: "01.02.003-rc.1", min_hub_version: "1.2.3+build.42", icon_url: icon, icon_svg_url: icon,
+    transport: "stdio", command: [text], socket_path: text, endpoint: text, mode, default_runtime_mode: mode,
+    runtime_modes: ["acp", mode], managed_terminal_modes: [mode], managed_launch: true,
+    runtime_controls: { acp: {}, [mode]: { model: "interactive", reasoning: "stable", permission: "interactive" } },
+    runtime_operations: { acp: { pin: "menu" }, [mode]: { rename: "direct", pin: "menu", archive: "unsupported", delete: "direct" } },
+    runtime_dependencies: { node: ">=22".padEnd(128, " ") },
+  });
+  validateManifest({
+    ...minimal, description: "", endpoint: "", socket_path: "", runtime_modes: [], managed_terminal_modes: [],
+    runtime_dependencies: {}, runtime_controls: {}, runtime_operations: { acp: {} },
+  });
+  const namedModes = parseManifest([
+    'runtime_modes: ["Desktop / ACP"]',
+    "runtime_controls:",
+    '  Desktop / ACP: {"model":"stable"}',
+    "runtime_operations:",
+    "  'Desktop / ACP': {pin: menu}",
+  ].join("\n"));
+  validateManifest({ ...minimal, ...namedModes });
+  assert.equal(namedModes.runtime_controls["Desktop / ACP"].model, "stable");
+  assert.equal(namedModes.runtime_operations["Desktop / ACP"].pin, "menu");
+  // These inputs pass the official schema and reach the Antigravity-specific probe check.
+  assert.throws(() => validateManifest({ ...minimal, id: "a".repeat(128) }), /manifest\.id: expected "antigravity"/);
+  assert.throws(() => validateManifest({ ...minimal, integration_mode: "desktop-automation" }), /manifest\.integration_mode: expected "protocol-native"/);
+});
+
+test("d98a759 rejects out-of-range strings, malformed URLs, invalid enums and extra nested properties", async () => {
+  const { parseManifest, validateManifest } = await import("../scripts/validate-manifest.mjs");
+  const manifest = parseManifest(fs.readFileSync(path.join(root, "pluginbridge-plugin.yaml"), "utf8"));
+  function rejects(key, value) {
+    assert.throws(() => validateManifest({ ...manifest, [key]: value }), new RegExp("manifest\\." + key + "\\b"));
+  }
+  assert.throws(() => validateManifest({ ...manifest, id: "a".repeat(129) }), /manifest\.id: must match/);
+  rejects("display_name", "");
+  rejects("display_name", "🧭".repeat(257));
+  for (const key of ["version", "min_hub_version"]) rejects(key, "1.2.3-rc+build");
+  for (const key of ["description", "socket_path", "endpoint"]) rejects(key, "x".repeat(4097));
+  for (const key of ["icon_url", "icon_svg_url"]) {
+    for (const url of ["http://icons.example", "https://user@icons.example", "https://icons.example/a b",
+      "https://icons.example/".padEnd(1025, "a")]) rejects(key, url);
+  }
+  for (const key of ["mode", "default_runtime_mode"]) {
+    rejects(key, "");
+    rejects(key, "a".repeat(129));
+  }
+  for (const key of ["runtime_modes", "managed_terminal_modes"]) {
+    for (const value of [["a", "a"], [""], ["a".repeat(129)], [1], "acp"]) rejects(key, value);
+  }
+  for (const value of [[], [""], ["x".repeat(4097)]]) rejects("command", value);
+  rejects("transport", "http");
+  rejects("integration_mode", "native");
+  rejects("managed_launch", "true");
+  rejects("runtime_controls", { cli: { model: "direct" } });
+  rejects("runtime_controls", { cli: [] });
+  rejects("runtime_operations", { cli: { edit: "menu" } });
+  rejects("runtime_operations", { cli: null });
+  for (const value of ["", "x".repeat(129), 22]) rejects("runtime_dependencies", { node: value });
+  rejects("capabilities", { ...manifest.capabilities, can_open_draft: "true" });
 });
 
 test("validator CLI enforces a supplied conformance schema and reports the failing field", (t) => {
