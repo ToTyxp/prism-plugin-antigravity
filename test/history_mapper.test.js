@@ -3,6 +3,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("fs");
+const os = require("os");
 const path = require("path");
 const { EventEmitter } = require("events");
 const { createTranscriptWatcher } = require("../src/transcript_watcher");
@@ -11,9 +12,7 @@ const {
 } = require("../src/history_mapper");
 
 function fixture(t) {
-  const scratch = path.join(__dirname, "..", ".task-tmp");
-  fs.mkdirSync(scratch, { recursive: true });
-  const dir = fs.mkdtempSync(path.join(scratch, "history-"));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "prism-antigravity-history-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   return { dir, file: path.join(dir, "transcript.jsonl"), fullPath: path.join(dir, "transcript_full.jsonl") };
 }
