@@ -21,12 +21,30 @@ function readRecords(filePath) {
   return new Map();
 }
 
+function chmodIfSupported(filePath, mode) {
+  try {
+    fs.chmodSync(filePath, mode);
+  } catch {
+    // Some filesystems do not support POSIX permission changes.
+  }
+}
+
+function ensureStateDirectory(dir) {
+  const created = fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const stat = fs.lstatSync(dir);
+  const owned = typeof process.getuid === "function" && stat.uid === process.getuid();
+  if (stat.isDirectory() && (created || owned) && (stat.mode & 0o777) !== 0o700) {
+    chmodIfSupported(dir, 0o700);
+  }
+}
+
 function writeRecords(filePath, records) {
   const json = JSON.stringify(Object.fromEntries(records));
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  ensureStateDirectory(path.dirname(filePath));
   const tempPath = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
   try {
-    fs.writeFileSync(tempPath, json, "utf8");
+    fs.writeFileSync(tempPath, json, { encoding: "utf8", mode: 0o600, flag: "wx" });
+    chmodIfSupported(tempPath, 0o600);
     fs.renameSync(tempPath, filePath);
   } catch (error) {
     fs.rmSync(tempPath, { force: true });

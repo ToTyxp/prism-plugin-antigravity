@@ -25,7 +25,9 @@ function resolveConfig(env = process.env, options = {}) {
   const appDataDir = env.PRISM_ANTIGRAVITY_APP_DATA_DIR?.trim() || DEFAULT_APP_DATA_DIR;
   const dataDir = path.join(geminiDir, appDataDir);
   const brainDir = path.join(dataDir, "brain");
-  const stateDir = env.PRISM_ANTIGRAVITY_STATE_DIR?.trim() || path.join(os.tmpdir(), "prism-plugin-antigravity");
+  const stateDir = env.PRISM_ANTIGRAVITY_STATE_DIR?.trim() || (typeof process.getuid === "function"
+    ? path.join(os.tmpdir(), `prism-plugin-antigravity-${process.getuid()}`)
+    : path.join(homeDir, ".prism-plugin-antigravity"));
   const skipPermissions = parseBoolEnv(env.PRISM_ANTIGRAVITY_SKIP_PERMISSIONS);
   const sandbox = parseBoolEnv(env.PRISM_ANTIGRAVITY_SANDBOX);
 

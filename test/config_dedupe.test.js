@@ -12,7 +12,9 @@ test("default ACP arguments and transcripts use the Antigravity app data directo
   const config = resolveConfig({}, { existsSync: () => false });
   const geminiDir = path.join(os.homedir(), ".gemini");
   const dataDir = path.join(geminiDir, "antigravity");
-  const stateDir = path.join(os.tmpdir(), "prism-plugin-antigravity");
+  const stateDir = typeof process.getuid === "function"
+    ? path.join(os.tmpdir(), `prism-plugin-antigravity-${process.getuid()}`)
+    : path.join(os.homedir(), ".prism-plugin-antigravity");
 
   assert.equal(config.homeDir, os.homedir());
   assert.equal(config.agyBin, "agy");
@@ -114,11 +116,36 @@ test("both transcript paths reject empty IDs and path traversal", () => {
   }
 });
 
-function tempDedupeFile(t) {
+function tempDir(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "prism-dedupe-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  return path.join(dir, "state", "message-dedupe.json");
+  return dir;
 }
+
+function tempDedupeFile(t) {
+  return path.join(tempDir(t), "state", "message-dedupe.json");
+}
+
+test("new default and existing custom state directories keep receipts private under umask 022", {
+  skip: process.platform === "win32",
+}, (t) => {
+  const root = tempDir(t);
+  t.mock.method(os, "tmpdir", () => root);
+  const oldMask = process.umask(0o022);
+  try {
+    const existing = path.join(root, "custom");
+    fs.mkdirSync(existing, { mode: 0o755 });
+    for (const env of [{}, { PRISM_ANTIGRAVITY_STATE_DIR: existing }]) {
+      const config = resolveConfig(env, { homeDir: root, existsSync: () => false });
+      const store = createDedupeStore({ filePath: config.dedupeFilePath });
+      store.set("private", { session_id: "s1" });
+      assert.equal(fs.statSync(config.stateDir).mode & 0o777, 0o700);
+      assert.equal(fs.statSync(config.dedupeFilePath).mode & 0o777, 0o600);
+    }
+  } finally {
+    process.umask(oldMask);
+  }
+});
 
 test("dedupe records survive reopening and have independent nested data", (t) => {
   const filePath = tempDedupeFile(t);
