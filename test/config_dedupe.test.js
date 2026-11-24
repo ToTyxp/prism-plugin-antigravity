@@ -1,10 +1,12 @@
 "use strict";
 
 const assert = require("node:assert/strict");
+const { once } = require("node:events");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
+const { Worker } = require("node:worker_threads");
 const { parseBoolEnv, resolveConfig } = require("../src/config");
 const { createDedupeStore } = require("../src/dedupe_store");
 
@@ -167,6 +169,122 @@ test("dedupe records survive reopening and have independent nested data", (t) =>
   assert.equal(reopened.size(), 1);
   assert.equal(reopened.has("__proto__"), true);
   assert.deepEqual(reopened.get("__proto__"), expected);
+});
+
+test("overlapping stores preserve both receipts on disk and can read each other's writes", (t) => {
+  const filePath = tempDedupeFile(t);
+  const a = createDedupeStore({ filePath });
+  const b = createDedupeStore({ filePath });
+  const first = { session_id: "s1", created_at: "2025-01-01T00:00:00Z" };
+  const second = { session_id: "s2", created_at: "2025-01-02T00:00:00Z" };
+  a.set("a", first);
+  b.set("b", second);
+
+  const reopened = createDedupeStore({ filePath });
+  assert.deepEqual(reopened.get("a"), first);
+  assert.deepEqual(reopened.get("b"), second);
+  assert.equal(a.has("b"), true);
+  assert.deepEqual(a.get("b"), second);
+  assert.deepEqual(b.get("a"), first);
+});
+
+test("a partial status update preserves the latest receipt fields and original creation time", (t) => {
+  const filePath = tempDedupeFile(t);
+  const a = createDedupeStore({ filePath });
+  const b = createDedupeStore({ filePath });
+  const original = {
+    created_at: "2025-01-01T00:00:00Z",
+    session_id: "s1",
+    Receipt: { Accepted: true, NativeMessageID: "native-a" },
+  };
+  a.set("a", original);
+  b.set("a", { Receipt: { Detail: "submitted" } });
+  a.set("a", { Receipt: { Accepted: false }, status: "rejected" });
+
+  const expected = {
+    ...original,
+    Receipt: { ...original.Receipt, Detail: "submitted", Accepted: false },
+    status: "rejected",
+  };
+  assert.deepEqual(b.get("a"), expected);
+  assert.deepEqual(createDedupeStore({ filePath }).get("a"), expected);
+});
+
+test("overlapping stores evict and clear the latest receipts without restoring old entries", (t) => {
+  const filePath = tempDedupeFile(t);
+  const a = createDedupeStore({ filePath, maxEntries: 2 });
+  const b = createDedupeStore({ filePath, maxEntries: 2 });
+  a.set("old", { created_at: "2025-01-01T00:00:00Z" });
+  b.set("new", { created_at: "2025-01-03T00:00:00Z" });
+  a.set("middle", { created_at: "2025-01-02T00:00:00Z" });
+  assert.equal(b.has("old"), false);
+  assert.equal(b.size(), 2);
+  assert.equal(b.has("middle"), true);
+  assert.equal(b.has("new"), true);
+
+  b.clear();
+  assert.equal(a.get("middle"), null);
+  a.set("after-clear", {});
+  assert.equal(b.size(), 1);
+  assert.equal(b.has("after-clear"), true);
+  assert.equal(createDedupeStore({ filePath }).has("new"), false);
+});
+
+test("concurrent writers recover an abandoned lock and persist every receipt", async (t) => {
+  const filePath = tempDedupeFile(t);
+  const store = createDedupeStore({ filePath });
+  const lockPath = `${filePath}.lock`;
+  fs.mkdirSync(path.dirname(filePath), { mode: 0o700 });
+  fs.writeFileSync(lockPath, "", { mode: 0o600 });
+  const abandoned = new Date(Date.now() - 6000);
+  fs.utimesSync(lockPath, abandoned, abandoned);
+
+  const count = 16;
+  const worker = new Worker(`
+    const { parentPort, workerData } = require("node:worker_threads");
+    const { createDedupeStore } = require(workerData.storeModule);
+    const store = createDedupeStore({ filePath: workerData.filePath });
+    parentPort.once("message", () => {
+      for (let i = 0; i < workerData.count; i++) store.set("worker-" + i, { index: i });
+    });
+    parentPort.postMessage("ready");
+  `, { eval: true, workerData: { filePath, count, storeModule: require.resolve("../src/dedupe_store") } });
+  t.after(() => worker.terminate());
+  await once(worker, "message");
+  const exited = once(worker, "exit");
+  worker.postMessage("start");
+  for (let i = 0; i < count; i++) store.set("main-" + i, { index: i });
+  assert.deepEqual(await exited, [0]);
+
+  const reopened = createDedupeStore({ filePath });
+  assert.equal(reopened.size(), 2 * count);
+  for (let i = 0; i < count; i++) {
+    assert.equal(reopened.get("main-" + i).index, i);
+    assert.equal(reopened.get("worker-" + i).index, i);
+  }
+  assert.deepEqual(fs.readdirSync(path.dirname(filePath)), [path.basename(filePath)]);
+});
+
+test("a resumed writer leaves a replacement lock and its owner's receipts intact", (t) => {
+  const filePath = tempDedupeFile(t);
+  const store = createDedupeStore({ filePath });
+  store.set("prior", { session_id: "s1" });
+  const lockPath = `${filePath}.lock`;
+  const writeFile = fs.writeFileSync;
+  t.mock.method(fs, "writeFileSync", (target, data, options) => {
+    if (typeof target === "number") {
+      // The writer paused before publishing its PID. A peer recovered the empty lock.
+      fs.unlinkSync(lockPath);
+      writeFile(lockPath, String(process.pid), { flag: "wx", mode: 0o600 });
+      const old = new Date(Date.now() - 6000);
+      fs.utimesSync(lockPath, old, old);
+    }
+    return writeFile(target, data, options);
+  });
+
+  assert.throws(() => store.clear(), { code: "ETIMEDOUT" });
+  assert.equal(fs.readFileSync(lockPath, "utf8"), String(process.pid));
+  assert.equal(createDedupeStore({ filePath }).get("prior").session_id, "s1");
 });
 
 test("dedupe rejects empty and non-string message IDs", (t) => {
