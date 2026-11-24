@@ -130,9 +130,11 @@ function mockAgent() {
       });
       initialized = true;
       process.stdout.write("\nmock agent starting\nnull\r\n");
+      const versions = { "version-2": 2, "version-string": "1", "version-missing": undefined };
+      const protocolVersion = Object.hasOwn(versions, mode) ? versions[mode] : 1;
       send({ id, result: {
         agentInfo: { name: "mock-agy" }, agentCapabilities: { loadSession: true },
-        authMethods: [], protocolVersion: 1,
+        authMethods: [], protocolVersion,
       } });
       return;
     }
@@ -260,6 +262,27 @@ test("initialize and list share in-flight calls and reuse the initialized child"
   assert.equal(spawnImpl.mock.callCount(), 1);
   assert.deepEqual(spawnImpl.mock.calls[0].arguments[2].stdio, ["pipe", "pipe", "pipe"]);
 });
+
+for (const [mode, detail] of [["version-2", "2"], ["version-string", '"1"'], ["version-missing", "missing"]]) {
+  test(`${mode} rejects all initialization waiters and closes the incompatible child`, { timeout: 6000 }, async (t) => {
+    const { client, spawnImpl } = setup(t);
+    spawnImpl.mock.mockImplementationOnce((bin, [flag, script], options) => spawn(bin, [flag, script, mode], options));
+    const waiters = [client.ensureInitialized(), client.ensureInitialized(), client.listSessions()];
+    const child = spawnImpl.mock.calls[0].result;
+    const closed = once(child, "close");
+    for (const result of await Promise.allSettled(waiters)) {
+      assert.equal(result.status, "rejected");
+      assert.equal(result.reason.message, `unsupported_protocol_version: ${detail}`);
+    }
+    await closed;
+    assert.equal(child.killed, true);
+    assert.equal(client.isRunning(), false);
+    assert.equal(client.getPid(), null);
+    const restarted = await client.ensureInitialized();
+    assert.equal(restarted.protocolVersion, 1);
+    assert.equal(spawnImpl.mock.callCount(), 2);
+  });
+}
 
 test("list propagates RPC errors to all waiters and permits retry", async (t) => {
   const { client } = setup(t, "error-list");

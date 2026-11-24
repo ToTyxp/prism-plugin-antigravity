@@ -6,6 +6,7 @@ const { EventEmitter, addAbortListener } = require("node:events");
 const { createInterface } = require("node:readline");
 const { PLUGIN_VERSION, approvalActionStyle, nowISO } = require("./contracts");
 
+const ACP_PROTOCOL_VERSION = 1;
 const STDERR_TAIL_LENGTH = 4096;
 const MAX_SESSION_LIST_PAGES = 100;
 
@@ -307,14 +308,22 @@ function createAcpClient({
 
   function initialize(conn) {
     if (!conn.initialization) {
-      const params = { protocolVersion: 1, clientCapabilities: {}, clientInfo };
-      conn.initialization = conn.rpc.request("initialize", params).reply.then((result) => ({
-        agentInfo: result.agentInfo,
-        agentCapabilities: result.agentCapabilities ?? {},
-        authMethods: result.authMethods ?? [],
-        pid: conn.rpc.child.pid,
-        protocolVersion: result.protocolVersion,
-      })).catch((error) => {
+      const params = { protocolVersion: ACP_PROTOCOL_VERSION, clientCapabilities: {}, clientInfo };
+      conn.initialization = conn.rpc.request("initialize", params).reply.then((result) => {
+        const protocolVersion = result?.protocolVersion;
+        if (protocolVersion !== ACP_PROTOCOL_VERSION) {
+          const error = new Error(`unsupported_protocol_version: ${JSON.stringify(protocolVersion) ?? "missing"}`);
+          conn.rpc.close(error.message);
+          throw error;
+        }
+        return {
+          agentInfo: result.agentInfo,
+          agentCapabilities: result.agentCapabilities ?? {},
+          authMethods: result.authMethods ?? [],
+          pid: conn.rpc.child.pid,
+          protocolVersion,
+        };
+      }).catch((error) => {
         conn.initialization = null;
         throw error;
       });
