@@ -55,6 +55,10 @@ function mockAgent() {
     assert.ok(!prompts.has(sessionId) && !loading.has(sessionId), "overlapping session writes");
     const turn = { sessionId, text, id, cancelled: false, approved: false };
     prompts.set(sessionId, turn);
+    if (mode === "orphan-permissions" && (text === "fail" || text === "immediate")) {
+      askPermission(turn, id);
+      askPermission(turn, `second-${id}`);
+    }
     if (text === "immediate") return finishPrompt(turn, "end_turn");
     if (text === "fail") {
       prompts.delete(sessionId);
@@ -482,4 +486,32 @@ test("a prompt RPC error rejects completion and releases the session for another
   await assert.rejects(failed.done, { code: -32002, message: "prompt failed" });
   const next = await client.promptAsync({ sessionId: "s1", text: "immediate" });
   assert.equal((await next.done).status, "completed");
+});
+
+test("failed and completed prompts retire every unanswered approval for their run", turnTimeout, async (t) => {
+  const { client } = setup(t, "orphan-permissions");
+  const required = once(client, "approval.required");
+  const other = await client.promptAsync({ sessionId: "other", text: "hello" });
+  const [otherApproval] = await required;
+  const cleared = [];
+  client.on("approval.cleared", (event) => {
+    cleared.push(event);
+    assert.equal(client.getPendingApproval(event.session_id), null);
+  });
+
+  for (const text of ["fail", "immediate"]) {
+    const requested = nextApprovals(client, 2);
+    const run = await client.promptAsync({ sessionId: "s1", text });
+    const approvals = await requested;
+    if (text === "fail") await assert.rejects(run.done, { code: -32002, message: "prompt failed" });
+    else assert.equal((await run.done).stopReason, "end_turn");
+
+    assert.deepEqual(cleared.splice(0), approvals.map(({ session_id, approval_request_id }) => ({
+      session_id, approval_request_id, reason: "run_ended",
+    })));
+    assert.deepEqual(client.getAllPendingApprovals(), [otherApproval]);
+    for (const approval of approvals) await assert.rejects(client.resolvePermission(select(approval)), /cleared/i);
+  }
+  await client.resolvePermission(select(otherApproval));
+  assert.equal((await other.done).status, "completed");
 });

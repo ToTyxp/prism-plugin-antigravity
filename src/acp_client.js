@@ -195,25 +195,33 @@ function createAcpClient({
     if (run && !conn.rpc.closedError) events.emit("run.updated", runSnapshot(run));
   }
 
-  function clearApproval(conn, record, reason, actionId) {
-    const { session_id, approval_request_id } = record.approval;
-    if (!conn.approvals.delete(approval_request_id)) return;
-    const run = conn.runs.get(session_id);
-    if (run && !pendingFor(conn, session_id)) {
-      run.status = "running";
-      run.approval_blocked = false;
+  function clearApprovals(conn, records, reason, actionId) {
+    // Retire the whole batch before a listener can try to answer another request.
+    const removed = [];
+    for (const record of records) {
+      if (conn.approvals.delete(record.approval.approval_request_id)) {
+        record.replied = true;
+        removed.push(record.approval);
+      }
     }
-    const cleared = { session_id, approval_request_id, reason };
-    if (reason === "resolved") cleared.action_id = actionId;
-    events.emit("approval.cleared", cleared);
-    if (run && !conn.rpc.closedError) events.emit("run.updated", runSnapshot(run));
+    for (const { session_id, approval_request_id } of removed) {
+      const run = conn.runs.get(session_id);
+      if (run && !pendingFor(conn, session_id)) {
+        run.status = "running";
+        run.approval_blocked = false;
+      }
+      const cleared = { session_id, approval_request_id, reason };
+      if (reason === "resolved") cleared.action_id = actionId;
+      events.emit("approval.cleared", cleared);
+      if (run && !conn.rpc.closedError) events.emit("run.updated", runSnapshot(run));
+    }
   }
 
   async function answerPermission(conn, record, outcome, reason) {
     // Claim the request before yielding to a second resolution or a concurrent cancel.
     record.replied = true;
     await conn.rpc.write({ id: record._rpcId, result: { outcome } });
-    clearApproval(conn, record, reason, outcome.optionId);
+    clearApprovals(conn, [record], reason, outcome.optionId);
   }
 
   async function resolvePermission({ approvalRequestId, actionId, sessionId }) {
@@ -266,7 +274,7 @@ function createAcpClient({
     rpc.once("disconnected", (error) => {
       current = null;
       conn.runs.clear();
-      for (const record of conn.approvals.values()) clearApproval(conn, record, "disconnected");
+      clearApprovals(conn, conn.approvals.values(), "disconnected");
       events.emit("disconnected", error);
     });
     return conn;
@@ -363,6 +371,10 @@ function createAcpClient({
       onSettled() {
         conn.runs.delete(sessionId);
         conn.cancelling.delete(sessionId);
+        if (conn.rpc.closedError) return; // Disconnect owns cleanup for the whole connection.
+        const unanswered = Array.from(conn.approvals.values()).filter(({ approval, replied }) =>
+          !replied && approval.session_id === sessionId && approval.run_id === runId);
+        clearApprovals(conn, unanswered, "run_ended");
       },
     });
     run.done = reply.then(({ stopReason }) => ({
