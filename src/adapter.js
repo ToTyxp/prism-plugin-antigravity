@@ -45,9 +45,14 @@ function createAntigravityAdapter(options = {}) {
   const conversations = new Map();
   const drafts = new Map();
   const submissions = new Map();
+  const loadedSessions = new Map();
   const sessionRuns = new Map();
   const subscribers = new Map();
   let closed = false;
+
+  function ensureOpen() {
+    if (closed) throw new Error("Antigravity adapter closed");
+  }
 
   function nativeSession(sid, cwd) {
     return {
@@ -58,6 +63,7 @@ function createAntigravityAdapter(options = {}) {
 
   async function probe() {
     try {
+      ensureOpen();
       await acpClient.ensureInitialized();
       return buildCapability({ available: true });
     } catch (err) {
@@ -66,6 +72,7 @@ function createAntigravityAdapter(options = {}) {
   }
 
   async function discover() {
+    ensureOpen();
     const init = await acpClient.ensureInitialized();
     return {
       PluginID: PLUGIN_ID, Surface: VISIBILITY_SURFACE, Endpoint: endpoint,
@@ -76,6 +83,7 @@ function createAntigravityAdapter(options = {}) {
   }
 
   async function listSessions() {
+    ensureOpen();
     const sessions = await acpClient.listSessions();
     metadata.clear();
     return sessions.map(({ sessionId, title, cwd, updatedAt }) => {
@@ -89,14 +97,20 @@ function createAntigravityAdapter(options = {}) {
   }
 
   async function attachSession(req) {
-    const sid = required(req?.NativeSessionID || req?.NativeThreadID, "NativeSessionID or NativeThreadID");
+    const sid = required(req?.NativeSessionID?.trim() || req?.NativeThreadID, "NativeSessionID or NativeThreadID");
     if (!metadata.has(sid)) await listSessions();
     if (!metadata.has(sid)) throw new Error(`session not found: ${sid}`);
-    if (req.PrismConversationID) conversations.set(sid, req.PrismConversationID);
+    if (req.PrismConversationID) {
+      for (const [previous, conversation] of conversations) {
+        if (conversation === req.PrismConversationID) conversations.delete(previous);
+      }
+      conversations.set(sid, req.PrismConversationID);
+    }
     return nativeSession(sid, req.Cwd);
   }
 
   function openDraft(req) {
+    ensureOpen();
     const draftID = required(req?.DraftID, "DraftID");
     const openedAt = Date.now();
     for (const draft of drafts.values()) {
@@ -109,7 +123,7 @@ function createAntigravityAdapter(options = {}) {
   }
 
   function getDraft(req) {
-    const id = req?.DraftID?.trim();
+    const id = typeof req?.DraftID === "string" ? req.DraftID.trim() : "";
     const draft = drafts.get(id);
     if (!draft || Date.now() - draft.openedAt > DRAFT_TTL_MS) {
       drafts.delete(id);
@@ -175,18 +189,22 @@ function createAntigravityAdapter(options = {}) {
   }
 
   function liveApproval(sid) {
-    const approval = acpClient.getPendingApproval(sid);
-    if (!approval || sessionRuns.get(sid)?.get(approval.run_id)?.completedAt) return null;
-    return approval;
+    const pending = acpClient.getPendingApproval(sid);
+    if (!pending) return null;
+    function isLive(approval) {
+      if (!approval.run_id) return true;
+      const run = sessionRuns.get(sid)?.get(approval.run_id);
+      return run ? !run.completedAt : acpClient.getActiveRun(sid)?.runId === approval.run_id;
+    }
+    if (isLive(pending)) return pending;
+    return acpClient.getAllPendingApprovals().find((approval) => approval.session_id === sid && isLive(approval)) ?? null;
   }
 
-  function readStatus(session, runID) {
-    const sid = sessionID(session);
-    const run = lookupRun(sid, runID);
-    if (runID && !run) throw new Error(`run not found: ${runID}`);
-    const pending = liveApproval(sid);
-    const blocked = Boolean(pending && (!runID || !pending.run_id || pending.run_id === runID));
-    const status = blocked ? "waiting_approval" : run?.status === "waiting_approval" ? "running" : run?.status || "idle";
+  function runStatus(run, approval) {
+    const blocked = Boolean(approval);
+    let status = run?.status || "idle";
+    if (blocked) status = "waiting_approval";
+    else if (status === "waiting_approval") status = "running";
     const running = status === "running" || status === "waiting_approval";
     const startedAt = run?.startedAt || "";
     const completedAt = run?.completedAt || "";
@@ -198,10 +216,19 @@ function createAntigravityAdapter(options = {}) {
     };
   }
 
-  function readDetail(session, approval = liveApproval(sessionID(session))) {
+  function readStatus(session, runID) {
+    const sid = sessionID(session);
+    const run = lookupRun(sid, runID);
+    if (runID && !run) throw new Error(`run not found: ${runID}`);
+    const approval = liveApproval(sid);
+    const otherRun = runID && approval?.run_id && approval.run_id !== runID;
+    return runStatus(run, otherRun ? null : approval);
+  }
+
+  function detailSnapshot(session, approval) {
     const sid = sessionID(session);
     const meta = metadata.get(sid);
-    const status = readStatus(session);
+    const status = runStatus(lookupRun(sid), approval);
     const run = sessionRuns.get(sid)?.get(status.turn_id);
     return {
       conversation_id: conversations.get(sid) || sid, plugin_id: PLUGIN_ID, title: meta?.title || sid,
@@ -218,6 +245,10 @@ function createAntigravityAdapter(options = {}) {
       },
       updated_at: Date.now(),
     };
+  }
+
+  function readDetail(session) {
+    return detailSnapshot(session, liveApproval(sessionID(session)));
   }
 
   // The message ID is the primary lookup. The session index also permits Hub to
@@ -271,20 +302,57 @@ function createAntigravityAdapter(options = {}) {
     return visibility(marker, evidence);
   }
 
-  async function confirmSubmission(sid, marker, runId) {
+  async function waitForTranscript(sid, marker) {
     const deadline = Date.now() + Math.min(config.visibilityTimeoutMs, TRANSCRIPT_GRACE_MS);
-    let evidence = transcriptEvidence(sid, marker);
-    while (!evidence && existsSync(config.transcriptPath(sid)) && Date.now() < deadline) {
+    while (Date.now() < deadline) {
       await delay(Math.min(40, deadline - Date.now()));
-      evidence = transcriptEvidence(sid, marker);
+      const evidence = transcriptEvidence(sid, marker);
+      if (evidence) return evidence;
     }
-    return visibility(marker, evidence || acceptanceEvidence(sid, runId));
+    return "";
+  }
+
+  function persistResult(id, result) {
+    const prior = dedupeStore.get(id);
+    const sid = result.Session.NativeSessionID;
+    if (prior?.Receipt && prior.Session.NativeSessionID !== sid) {
+      const others = (prior.otherSessions ?? []).filter((item) => item.Session.NativeSessionID !== sid);
+      dedupeStore.set(id, { ...prior, otherSessions: [...others, result] });
+    } else {
+      dedupeStore.set(id, { ...prior, ...result });
+    }
+  }
+
+  function indexMessage(sid, id) {
+    const index = visibilityIndex(sid);
+    const old = dedupeStore.get(index);
+    if (old?.messageIDs?.includes(id)) return;
+    const messageIDs = [id, ...(old?.messageIDs ?? []).filter((key) => dedupeStore.has(key))];
+    dedupeStore.set(index, { ...old, messageIDs, created_at: nowISO() });
+  }
+
+  // A session listed by ACP can belong to a previous process. Agents that
+  // advertise session/load must be able to resume it before the first prompt.
+  function prepareSession(sessionId, cwd) {
+    const existing = loadedSessions.get(sessionId);
+    if (existing || acpClient.getActiveRun(sessionId)) return existing;
+    const loading = Promise.resolve(acpClient.ensureInitialized()).then(async ({ agentCapabilities }) => {
+      ensureOpen();
+      if (agentCapabilities?.loadSession) await acpClient.loadSession({ sessionId, cwd });
+    }).catch((error) => {
+      if (loadedSessions.get(sessionId) === loading) loadedSessions.delete(sessionId);
+      throw error;
+    });
+    loadedSessions.set(sessionId, loading);
+    return loading;
   }
 
   async function deliver(session, cwd, message, id, prior) {
+    ensureOpen();
     if (!session) {
       const { sessionId } = await acpClient.newSession({ cwd });
       session = nativeSession(sessionId, cwd);
+      loadedSessions.set(sessionId, Promise.resolve());
       metadata.set(sessionId, { title: sessionId, cwd, updatedAt: nowISO() });
       // A rejected submission can retry on the session already allocated for it.
       dedupeStore.set(id, { ...prior, Session: session });
@@ -292,37 +360,41 @@ function createAntigravityAdapter(options = {}) {
     const sid = sessionID(session);
     let run = Array.from(sessionRuns.get(sid)?.values() ?? []).find((item) => item.messageID === id);
     if (!run) {
+      ensureOpen();
+      await prepareSession(sid, session.Cwd);
+      ensureOpen();
       const handle = await acpClient.promptAsync({ sessionId: sid, text: message.Text, runId: randomUUID() });
       run = trackRun(handle);
       run.messageID = id;
       run.text = message.Text;
       transcriptWatcher.notifyLiveUpdate(sid);
     }
+    const marker = message.Text?.trim() ? message.Text : id;
+    let evidence = transcriptEvidence(sid, marker);
     const result = {
       Session: session,
       Receipt: {
         NativeMessageID: run.runId, CanonicalNativeSessionID: sid, CanonicalNativeThreadID: sid,
         Accepted: true, Visible: true, Detail: "submitted to Antigravity ACP",
       },
-      Visibility: await confirmSubmission(sid, message.Text?.trim() ? message.Text : id, run.runId),
+      Visibility: visibility(marker, evidence || acceptanceEvidence(sid, run.runId)),
     };
-    if (prior?.Receipt && prior.Session.NativeSessionID !== sid) {
-      dedupeStore.set(id, { ...prior, otherSessions: [...(prior.otherSessions ?? []), result] });
-    } else {
-      dedupeStore.set(id, { ...prior, ...result });
+    // A restart during the transcript flush window must reuse the accepted prompt.
+    persistResult(id, result);
+    indexMessage(sid, id);
+    if (!evidence && existsSync(config.transcriptPath(sid))) {
+      evidence = await waitForTranscript(sid, marker);
+      if (evidence) {
+        result.Visibility = visibility(marker, evidence);
+        persistResult(id, result);
+      }
     }
-    const index = visibilityIndex(sid);
-    const old = dedupeStore.get(index);
-    const messageIDs = [id, ...(old?.messageIDs ?? []).filter((key) => key !== id && dedupeStore.has(key))];
-    dedupeStore.set(index, { ...old, messageIDs, created_at: nowISO() });
     return result;
   }
 
   async function submit(session, cwd, message) {
     const id = required(message?.PrismMessageID, "Message.PrismMessageID");
     const prior = dedupeStore.get(id);
-    const saved = storedResult(prior, session?.NativeSessionID);
-    if (saved) return saved;
     // SDK dispatch is concurrent. Claim the ID before another RPC can allocate a session.
     const pending = submissions.get(id);
     if (pending) {
@@ -330,6 +402,12 @@ function createAntigravityAdapter(options = {}) {
       if (!session || result.Session.NativeSessionID === session.NativeSessionID) return result;
       return submit(session, cwd, message);
     }
+    const saved = storedResult(prior, session?.NativeSessionID);
+    if (saved) {
+      indexMessage(saved.Session.NativeSessionID, id);
+      return saved;
+    }
+    if (message.Text != null && typeof message.Text !== "string") throw new Error("Message.Text must be a string");
     const operation = deliver(session || prior?.Session, cwd, message, id, prior)
       .finally(() => submissions.delete(id));
     submissions.set(id, operation);
@@ -366,7 +444,9 @@ function createAntigravityAdapter(options = {}) {
       sessionId, streamId: request.stream_id, limit: request.limit, live: request.live, signal,
       getActiveRun: () => acpClient.getActiveRun(sessionId),
       fallbackReplay: async () => {
+        ensureOpen();
         const loaded = await acpClient.loadSession({ sessionId, cwd });
+        loadedSessions.set(sessionId, Promise.resolve());
         return mapAcpReplayToTurns(loaded.replayEvents, { sessionId });
       },
     });
@@ -380,7 +460,7 @@ function createAntigravityAdapter(options = {}) {
     let unwatch;
 
     function publish(requiredApproval) {
-      const detail = readDetail(session, requiredApproval);
+      const detail = detailSnapshot(session, requiredApproval || liveApproval(sid));
       const { status, summary } = detail.run;
       if (requiredApproval) {
         bus.emit("event", pluginEvent("approval.required", "waiting_approval", requiredApproval.tool_call?.title || summary,
@@ -428,6 +508,7 @@ function createAntigravityAdapter(options = {}) {
   }
 
   async function interrupt(session) {
+    ensureOpen();
     const sessionId = sessionID(session);
     await acpClient.cancel({ sessionId });
     publishState(sessionId);
@@ -450,22 +531,28 @@ function createAntigravityAdapter(options = {}) {
     "run.started": runChanged,
     "run.updated": runChanged,
     "approval.required": (approval) => publishState(approval.session_id, approval),
-    "approval.cleared": ({ session_id }) => publishState(session_id),
+    "approval.cleared": ({ session_id }) => publishState(session_id, liveApproval(session_id)),
     disconnected: () => {
+      loadedSessions.clear();
       for (const sid of subscribers.keys()) publishState(sid);
     },
   };
   for (const [event, handler] of Object.entries(handlers)) acpClient.on(event, handler);
 
-  function close() {
+  async function close() {
     if (closed) return;
     closed = true;
     for (const listeners of subscribers.values()) {
       for (const sub of listeners) sub.stop();
     }
     for (const [event, handler] of Object.entries(handlers)) acpClient.off(event, handler);
-    transcriptWatcher.close();
-    return acpClient.close();
+    loadedSessions.clear();
+    drafts.clear();
+    try {
+      await transcriptWatcher.close();
+    } finally {
+      await acpClient.close();
+    }
   }
 
   return {
