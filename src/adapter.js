@@ -1,0 +1,478 @@
+"use strict";
+
+const { randomUUID } = require("node:crypto");
+const { EventEmitter, on } = require("node:events");
+const { existsSync } = require("node:fs");
+const { setTimeout: delay } = require("node:timers/promises");
+const { createAcpClient } = require("./acp_client");
+const { resolveConfig } = require("./config");
+const { PLUGIN_ID, VISIBILITY_SURFACE, buildCapability, nowISO } = require("./contracts");
+const { createDedupeStore } = require("./dedupe_store");
+const { checkTranscriptVisibility, mapAcpReplayToTurns } = require("./history_mapper");
+const { createTranscriptWatcher } = require("./transcript_watcher");
+
+const DRAFT_TTL_MS = 120_000;
+const RECENT_RUNS_PER_SESSION = 32;
+const TRANSCRIPT_GRACE_MS = 250;
+
+function required(value, field) {
+  if (typeof value !== "string" || !value.trim()) throw new Error(`${field} is required`);
+  return value.trim();
+}
+
+function sessionID(session) {
+  return required(session?.NativeSessionID, "NativeSessionID");
+}
+
+function pluginEvent(Type, Status, Summary, Payload, ID = randomUUID()) {
+  return { ID, Type, Status, Summary, Payload, CreatedAt: nowISO() };
+}
+
+function createAntigravityAdapter(options = {}) {
+  const config = resolveConfig(options.env, options.configOptions);
+  const dedupeStore = options.dedupeStore ?? createDedupeStore({ filePath: config.dedupeFilePath });
+  const acpClient = options.acpClient ?? createAcpClient({
+    bin: config.agyBin, args: config.buildAcpArgs(), env: options.childEnv || process.env,
+    cwd: config.defaultCwd, requestTimeoutMs: config.requestTimeoutMs, spawnImpl: options.spawnImpl,
+  });
+  const transcriptWatcher = options.transcriptWatcher ?? createTranscriptWatcher({
+    getTranscriptPath: config.transcriptPath, getTranscriptFullPath: config.transcriptFullPath,
+    pollIntervalMs: options.pollIntervalMs,
+  });
+
+  const endpoint = `stdio://${config.agyBin}?app_data_dir=${config.appDataDir}`;
+  const metadata = new Map();
+  const conversations = new Map();
+  const drafts = new Map();
+  const submissions = new Map();
+  const sessionRuns = new Map();
+  const subscribers = new Map();
+  let closed = false;
+
+  function nativeSession(sid, cwd) {
+    return {
+      PluginID: PLUGIN_ID, NativeSessionID: sid, NativeThreadID: sid, Surface: VISIBILITY_SURFACE,
+      Endpoint: endpoint, Cwd: cwd || metadata.get(sid)?.cwd || config.defaultCwd, Visible: true,
+    };
+  }
+
+  async function probe() {
+    try {
+      await acpClient.ensureInitialized();
+      return buildCapability({ available: true });
+    } catch (err) {
+      return buildCapability({ available: false, unavailableReason: err.message });
+    }
+  }
+
+  async function discover() {
+    const init = await acpClient.ensureInitialized();
+    return {
+      PluginID: PLUGIN_ID, Surface: VISIBILITY_SURFACE, Endpoint: endpoint,
+      ProcessID: Number(init.pid || acpClient.getPid() || 0),
+      SessionHints: { app_data_dir: config.appDataDir, skip_permissions: String(config.skipPermissions) },
+      Verified: true, Detail: `${init.agentInfo?.name || "Antigravity ACP"} ${init.agentInfo?.version || ""}`.trim(),
+    };
+  }
+
+  async function listSessions() {
+    const sessions = await acpClient.listSessions();
+    metadata.clear();
+    return sessions.map(({ sessionId, title, cwd, updatedAt }) => {
+      metadata.set(sessionId, { title, cwd, updatedAt });
+      return {
+        ...nativeSession(sessionId, cwd), Title: title || sessionId, PrismConversationID: "",
+        Active: Boolean(acpClient.getActiveRun(sessionId)), LastActivityAt: updatedAt || nowISO(),
+        Metadata: { app_data_dir: config.appDataDir },
+      };
+    });
+  }
+
+  async function attachSession(req) {
+    const sid = required(req?.NativeSessionID || req?.NativeThreadID, "NativeSessionID or NativeThreadID");
+    if (!metadata.has(sid)) await listSessions();
+    if (!metadata.has(sid)) throw new Error(`session not found: ${sid}`);
+    if (req.PrismConversationID) conversations.set(sid, req.PrismConversationID);
+    return nativeSession(sid, req.Cwd);
+  }
+
+  function openDraft(req) {
+    const draftID = required(req?.DraftID, "DraftID");
+    const openedAt = Date.now();
+    for (const draft of drafts.values()) {
+      if (openedAt - draft.openedAt > DRAFT_TTL_MS) drafts.delete(draft.draftID);
+    }
+    const cwd = req.Cwd || config.defaultCwd;
+    const fingerprint = randomUUID();
+    drafts.set(draftID, { draftID, cwd, fingerprint, openedAt });
+    return { DraftID: draftID, Cwd: cwd, Controls: {}, DraftFingerprint: fingerprint };
+  }
+
+  function getDraft(req) {
+    const id = req?.DraftID?.trim();
+    const draft = drafts.get(id);
+    if (!draft || Date.now() - draft.openedAt > DRAFT_TTL_MS) {
+      drafts.delete(id);
+      throw new Error("draft_stale: draft not found or expired");
+    }
+    return draft;
+  }
+
+  function controlDraft(req) {
+    const draft = getDraft(req);
+    if (req.Action && !["describe", "noop"].includes(req.Action)) throw new Error("unsupported_draft_action");
+    return { DraftID: draft.draftID, Cwd: draft.cwd, Controls: {} };
+  }
+
+  function trackRun(handle) {
+    const { sessionId, runId } = handle;
+    let runs = sessionRuns.get(sessionId);
+    if (!runs) sessionRuns.set(sessionId, runs = new Map());
+    let run = runs.get(runId);
+    if (!run) {
+      run = { runId, sessionId, startedAt: handle.startedAt || nowISO(), preview: "", steps: [] };
+      runs.set(runId, run);
+      if (runs.size > RECENT_RUNS_PER_SESSION) runs.delete(runs.keys().next().value);
+
+      function finish(status, result) {
+        run.status = status;
+        run.preview = result.preview || run.preview;
+        run.completedAt = run.updatedAt = nowISO();
+        const event = pluginEvent("run", status, run.preview || status, {
+          native_session_id: sessionId, task_id: runId, stop_reason: result.stopReason || "",
+        }, `evt-run-${runId}`);
+        transcriptWatcher.notifyLiveUpdate(sessionId);
+        return event;
+      }
+
+      run.done = handle.done.then((result) => {
+        const status = result.stopReason === "cancelled" ? "cancelled" : result.status || "completed";
+        return finish(status, result);
+      }, () => finish("error", {}));
+    }
+    if (!run.completedAt) {
+      run.status = handle.status ?? run.status ?? "running";
+      run.preview = handle.preview ?? run.preview;
+      run.steps = handle.steps ?? run.steps;
+      run.updatedAt = nowISO();
+    }
+    return run;
+  }
+
+  function lookupRun(sid, runID) {
+    const active = acpClient.getActiveRun(sid);
+    if (active && (!runID || active.runId === runID)) return active;
+    const runs = sessionRuns.get(sid);
+    return runID ? runs?.get(runID) : runs && Array.from(runs.values()).at(-1);
+  }
+
+  async function waitForRun(session, runID) {
+    const sid = sessionID(session);
+    const handle = lookupRun(sid, runID);
+    if (!handle) throw new Error(`run not found: ${runID || sid}`);
+    const tracked = sessionRuns.get(sid)?.get(handle.runId) ?? trackRun(handle);
+    return tracked.done;
+  }
+
+  function liveApproval(sid) {
+    const approval = acpClient.getPendingApproval(sid);
+    if (!approval || sessionRuns.get(sid)?.get(approval.run_id)?.completedAt) return null;
+    return approval;
+  }
+
+  function readStatus(session, runID) {
+    const sid = sessionID(session);
+    const run = lookupRun(sid, runID);
+    if (runID && !run) throw new Error(`run not found: ${runID}`);
+    const pending = liveApproval(sid);
+    const blocked = Boolean(pending && (!runID || !pending.run_id || pending.run_id === runID));
+    const status = blocked ? "waiting_approval" : run?.status === "waiting_approval" ? "running" : run?.status || "idle";
+    const running = status === "running" || status === "waiting_approval";
+    const startedAt = run?.startedAt || "";
+    const completedAt = run?.completedAt || "";
+    return {
+      status, phase: { status }, preview: run?.preview || "", steps: run?.steps || [],
+      interruptible: running, primary_action: blocked ? "approval" : running ? "interrupt" : "send",
+      approval_blocked: blocked, turn_id: run?.runId || "", started_at: startedAt, completed_at: completedAt,
+      duration_ms: startedAt ? Math.max(0, (Date.parse(completedAt) || Date.now()) - Date.parse(startedAt)) : 0,
+    };
+  }
+
+  function readDetail(session, approval = liveApproval(sessionID(session))) {
+    const sid = sessionID(session);
+    const meta = metadata.get(sid);
+    const status = readStatus(session);
+    const run = sessionRuns.get(sid)?.get(status.turn_id);
+    return {
+      conversation_id: conversations.get(sid) || sid, plugin_id: PLUGIN_ID, title: meta?.title || sid,
+      cwd: session.Cwd || meta?.cwd || config.defaultCwd, pinned: false,
+      current_model: null, current_reasoning: null, current_permission: null,
+      model_options: [], reasoning_options: [], permission_options: [], interactive_controls: [],
+      interactive_surface: null, conversation_menu_available: false, actions: [], approval,
+      primary_action: status.primary_action,
+      run: {
+        task_id: status.turn_id, status: status.status, summary: status.preview || status.status, preview: status.preview,
+        interruptible: status.interruptible, can_queue: false, approval_blocked: Boolean(approval),
+        approval_request_id: approval?.approval_request_id || "", started_at: status.started_at,
+        updated_at: run?.updatedAt || meta?.updatedAt || "", completed_at: status.completed_at,
+      },
+      updated_at: Date.now(),
+    };
+  }
+
+  // The message ID is the primary lookup. The session index also permits Hub to
+  // check a text marker after restart, before Desktop has flushed its transcript.
+  function visibilityIndex(sid) {
+    return JSON.stringify(["visibility", sid]);
+  }
+
+  function storedResult(entry, sid) {
+    if (!entry?.Receipt) return undefined;
+    if (sid && entry.Session.NativeSessionID !== sid) {
+      return entry.otherSessions?.find((item) => item.Session.NativeSessionID === sid);
+    }
+    const { Session, Receipt, Visibility } = entry;
+    return { Session, Receipt, Visibility };
+  }
+
+  function acceptedRunID(sid, marker) {
+    if (typeof marker !== "string" || !marker.trim()) return "";
+    for (const run of sessionRuns.get(sid)?.values() ?? []) {
+      if (run.messageID && (run.messageID === marker || run.text?.includes(marker))) return run.runId;
+    }
+    const direct = storedResult(dedupeStore.get(marker), sid);
+    if (direct) return direct.Receipt.NativeMessageID;
+    const ids = dedupeStore.get(visibilityIndex(sid))?.messageIDs ?? [];
+    for (const id of ids) {
+      const saved = storedResult(dedupeStore.get(id), sid);
+      if (saved?.Visibility.Marker.includes(marker)) return saved.Receipt.NativeMessageID;
+    }
+    return "";
+  }
+
+  function transcriptEvidence(sid, marker) {
+    return checkTranscriptVisibility(config.transcriptPath(sid), marker, { fullPath: config.transcriptFullPath(sid) }).evidence;
+  }
+
+  function acceptanceEvidence(sid, runId) {
+    return runId ? `Antigravity ACP accepted prompt ${runId} for session ${sid}` : "";
+  }
+
+  function visibility(marker, evidence) {
+    return {
+      Visible: Boolean(evidence), Marker: marker, Evidence: evidence, CheckedAt: nowISO(),
+      FailureReason: evidence ? "" : "marker not found in transcript or accepted prompts",
+    };
+  }
+
+  function verifyVisibility(session, marker) {
+    const sid = sessionID(session);
+    const evidence = transcriptEvidence(sid, marker) || acceptanceEvidence(sid, acceptedRunID(sid, marker));
+    return visibility(marker, evidence);
+  }
+
+  async function confirmSubmission(sid, marker, runId) {
+    const deadline = Date.now() + Math.min(config.visibilityTimeoutMs, TRANSCRIPT_GRACE_MS);
+    let evidence = transcriptEvidence(sid, marker);
+    while (!evidence && existsSync(config.transcriptPath(sid)) && Date.now() < deadline) {
+      await delay(Math.min(40, deadline - Date.now()));
+      evidence = transcriptEvidence(sid, marker);
+    }
+    return visibility(marker, evidence || acceptanceEvidence(sid, runId));
+  }
+
+  async function deliver(session, cwd, message, id, prior) {
+    if (!session) {
+      const { sessionId } = await acpClient.newSession({ cwd });
+      session = nativeSession(sessionId, cwd);
+      metadata.set(sessionId, { title: sessionId, cwd, updatedAt: nowISO() });
+      // A rejected submission can retry on the session already allocated for it.
+      dedupeStore.set(id, { ...prior, Session: session });
+    }
+    const sid = sessionID(session);
+    let run = Array.from(sessionRuns.get(sid)?.values() ?? []).find((item) => item.messageID === id);
+    if (!run) {
+      const handle = await acpClient.promptAsync({ sessionId: sid, text: message.Text, runId: randomUUID() });
+      run = trackRun(handle);
+      run.messageID = id;
+      run.text = message.Text;
+      transcriptWatcher.notifyLiveUpdate(sid);
+    }
+    const result = {
+      Session: session,
+      Receipt: {
+        NativeMessageID: run.runId, CanonicalNativeSessionID: sid, CanonicalNativeThreadID: sid,
+        Accepted: true, Visible: true, Detail: "submitted to Antigravity ACP",
+      },
+      Visibility: await confirmSubmission(sid, message.Text?.trim() ? message.Text : id, run.runId),
+    };
+    if (prior?.Receipt && prior.Session.NativeSessionID !== sid) {
+      dedupeStore.set(id, { ...prior, otherSessions: [...(prior.otherSessions ?? []), result] });
+    } else {
+      dedupeStore.set(id, { ...prior, ...result });
+    }
+    const index = visibilityIndex(sid);
+    const old = dedupeStore.get(index);
+    const messageIDs = [id, ...(old?.messageIDs ?? []).filter((key) => key !== id && dedupeStore.has(key))];
+    dedupeStore.set(index, { ...old, messageIDs, created_at: nowISO() });
+    return result;
+  }
+
+  async function submit(session, cwd, message) {
+    const id = required(message?.PrismMessageID, "Message.PrismMessageID");
+    const prior = dedupeStore.get(id);
+    const saved = storedResult(prior, session?.NativeSessionID);
+    if (saved) return saved;
+    // SDK dispatch is concurrent. Claim the ID before another RPC can allocate a session.
+    const pending = submissions.get(id);
+    if (pending) {
+      const result = await pending;
+      if (!session || result.Session.NativeSessionID === session.NativeSessionID) return result;
+      return submit(session, cwd, message);
+    }
+    const operation = deliver(session || prior?.Session, cwd, message, id, prior)
+      .finally(() => submissions.delete(id));
+    submissions.set(id, operation);
+    return operation;
+  }
+
+  function startSessionWithMessage(req) {
+    return submit(null, req?.Cwd || config.defaultCwd, req?.Message);
+  }
+
+  async function startDraftWithMessage(req) {
+    const draft = getDraft(req);
+    const id = required(req.Message?.PrismMessageID, "Message.PrismMessageID");
+    if (draft.starting && draft.starting !== id) throw new Error("draft_busy");
+    draft.starting = id;
+    try {
+      const result = await startSessionWithMessage({ ...req, Cwd: req.Cwd || draft.cwd });
+      if (drafts.get(draft.draftID) === draft) drafts.delete(draft.draftID);
+      return result;
+    } finally {
+      delete draft.starting;
+    }
+  }
+
+  async function send(session, msg) {
+    const target = nativeSession(sessionID(session), session.Cwd);
+    return (await submit(target, target.Cwd, msg)).Receipt;
+  }
+
+  function readHistoryStream(session, request, signal) {
+    const sessionId = sessionID(session);
+    const cwd = session.Cwd || metadata.get(sessionId)?.cwd || config.defaultCwd;
+    return transcriptWatcher.createHistoryStream({
+      sessionId, streamId: request.stream_id, limit: request.limit, live: request.live, signal,
+      getActiveRun: () => acpClient.getActiveRun(sessionId),
+      fallbackReplay: async () => {
+        const loaded = await acpClient.loadSession({ sessionId, cwd });
+        return mapAcpReplayToTurns(loaded.replayEvents, { sessionId });
+      },
+    });
+  }
+
+  function subscribe(session, signal) {
+    const sid = sessionID(session);
+    const bus = new EventEmitter();
+    const queue = on(bus, "event");
+    let stopped = false;
+    let unwatch;
+
+    function publish(requiredApproval) {
+      const detail = readDetail(session, requiredApproval);
+      const { status, summary } = detail.run;
+      if (requiredApproval) {
+        bus.emit("event", pluginEvent("approval.required", "waiting_approval", requiredApproval.tool_call?.title || summary,
+          { approval: requiredApproval, detail_snapshot: detail }));
+      }
+      bus.emit("event", pluginEvent("desktop.state.changed", status, summary, { detail_snapshot: detail }));
+    }
+
+    function stop() {
+      if (!stopped) {
+        stopped = true;
+        signal?.removeEventListener("abort", stop);
+        unwatch?.();
+        const listeners = subscribers.get(sid);
+        listeners?.delete(listener);
+        if (!listeners?.size) subscribers.delete(sid);
+        queue.return();
+      }
+      return Promise.resolve({ done: true });
+    }
+
+    const listener = { publish, stop };
+    const stream = {
+      [Symbol.asyncIterator]: () => stream,
+      async next() {
+        if (stopped) return { done: true };
+        const { done, value } = await queue.next();
+        return done || stopped ? { done: true } : { done: false, value: value[0] };
+      },
+      return: stop,
+    };
+    if (closed || signal?.aborted) stop();
+    else {
+      unwatch = transcriptWatcher.watchSession(sid, () => publish());
+      if (!subscribers.has(sid)) subscribers.set(sid, new Set());
+      subscribers.get(sid).add(listener);
+      signal?.addEventListener("abort", stop, { once: true });
+      publish(liveApproval(sid));
+    }
+    return stream;
+  }
+
+  function publishState(sid, approval) {
+    for (const sub of subscribers.get(sid) ?? []) sub.publish(approval);
+  }
+
+  async function interrupt(session) {
+    const sessionId = sessionID(session);
+    await acpClient.cancel({ sessionId });
+    publishState(sessionId);
+  }
+
+  async function resolveApproval(req) {
+    const approvalRequestId = required(req?.ApprovalRequestID, "ApprovalRequestID");
+    const actionId = required(req?.ActionID, "ActionID");
+    const sessionId = req.Session?.NativeSessionID || undefined;
+    const sid = sessionId || acpClient.getAllPendingApprovals().find((a) => a.approval_request_id === approvalRequestId)?.session_id;
+    await acpClient.resolvePermission({ approvalRequestId, actionId, sessionId });
+    if (sid) publishState(sid);
+  }
+
+  function runChanged(run) {
+    trackRun(run);
+    transcriptWatcher.notifyLiveUpdate(run.sessionId);
+  }
+  const handlers = {
+    "run.started": runChanged,
+    "run.updated": runChanged,
+    "approval.required": (approval) => publishState(approval.session_id, approval),
+    "approval.cleared": ({ session_id }) => publishState(session_id),
+    disconnected: () => {
+      for (const sid of subscribers.keys()) publishState(sid);
+    },
+  };
+  for (const [event, handler] of Object.entries(handlers)) acpClient.on(event, handler);
+
+  function close() {
+    if (closed) return;
+    closed = true;
+    for (const listeners of subscribers.values()) {
+      for (const sub of listeners) sub.stop();
+    }
+    for (const [event, handler] of Object.entries(handlers)) acpClient.off(event, handler);
+    transcriptWatcher.close();
+    return acpClient.close();
+  }
+
+  return {
+    id: () => PLUGIN_ID, probe, discover, listSessions, attachSession, openDraft, controlDraft,
+    startDraftWithMessage, startSessionWithMessage, send, verifyVisibility, waitForRun, interrupt,
+    resolveApproval, readDetail, readStatus, readHistoryStream, subscribe, close,
+  };
+}
+
+module.exports = { createAntigravityAdapter };
