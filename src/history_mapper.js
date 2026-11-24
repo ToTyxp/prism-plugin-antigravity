@@ -198,9 +198,50 @@ function buildTurnsFromSteps(steps, { sessionId, activeRun } = {}) {
   return groups.map((group, i) => projectTurn(group, sessionId, i === groups.length - 1 ? activeRun : null));
 }
 
+const replayChunks = new Map([
+  ["user_message_chunk", ["USER_INPUT", "content"]],
+  ["agent_thought_chunk", ["PLANNER_RESPONSE", "thinking"]],
+  ["agent_message_chunk", ["PLANNER_RESPONSE", "content"]],
+]);
+
+function mapAcpReplayToTurns(replayEvents, { sessionId } = {}) {
+  const steps = [];
+  for (const [index, event] of replayEvents.entries()) {
+    const params = event.params ?? event;
+    if (sessionId != null && params.sessionId != null && params.sessionId !== sessionId) continue;
+    const update = params.update ?? params;
+    const kind = update.sessionUpdate ?? update.type;
+    const timestamp = update.timestamp ?? params.timestamp ?? event.timestamp;
+    const record = { step_index: index, timestamp };
+    if (replayChunks.has(kind)) {
+      const [type, field] = replayChunks.get(kind);
+      const chunk = textContent(update.content);
+      if (!chunk) continue;
+      const last = steps.at(-1);
+      if (last?.type === type && typeof last[field] === "string" && last.messageId === update.messageId) {
+        last[field] += chunk;
+        if (timestamp != null) last.updated_at = timestamp;
+      } else {
+        steps.push({ ...record, type, [field]: chunk, messageId: update.messageId });
+      }
+    } else if (kind === "tool_call") {
+      steps.push({ ...record, type: "PLANNER_RESPONSE", tool_calls: [update] });
+    } else if (kind === "tool_call_update") {
+      const output = update.rawOutput ?? update.content;
+      if (output == null && update.status !== "completed" && update.status !== "failed") continue;
+      steps.push({
+        ...record, type: "GENERIC", tool_call_id: callId(update), content: toolText(output),
+        status: update.status === "failed" ? "FAILED" : "DONE",
+      });
+    }
+  }
+  return buildTurnsFromSteps(steps, { sessionId });
+}
+
 module.exports = {
   stripUserRequestEnvelope,
   parseTranscriptFile,
   buildTurnsFromSteps,
+  mapAcpReplayToTurns,
   checkTranscriptVisibility,
 };

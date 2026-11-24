@@ -5,7 +5,7 @@ const assert = require("node:assert/strict");
 const fs = require("fs");
 const path = require("path");
 const {
-  stripUserRequestEnvelope, parseTranscriptFile, buildTurnsFromSteps, checkTranscriptVisibility,
+  stripUserRequestEnvelope, parseTranscriptFile, buildTurnsFromSteps, checkTranscriptVisibility, mapAcpReplayToTurns,
 } = require("../src/history_mapper");
 
 function fixture(t) {
@@ -141,4 +141,39 @@ test("an active run affects only the latest user turn, and empty and failed turn
   assert.deepEqual(failure(planner(3, "partial answer", "FAILED")).map((m) => m.Status), [undefined, "failed", "failed"]);
   assert.deepEqual(failure({ ...planner(3, "intermediate"), tool_calls: [{ id: "c" }] }).map((m) => m.Type),
     ["text", "progress"]);
+});
+
+function chunk(sessionUpdate, text) {
+  return { sessionUpdate, content: { type: "text", text } };
+}
+
+test("ACP replay joins message chunks and projects thoughts, calls and results as completed history", () => {
+  const updates = [
+    chunk("user_message_chunk", "<USER_REQUEST>\nfirst "),
+    chunk("user_message_chunk", "question\n</USER_REQUEST>"),
+    chunk("agent_thought_chunk", "look "),
+    chunk("agent_thought_chunk", "closer"),
+    chunk("agent_message_chunk", "checking"),
+    { sessionUpdate: "tool_call", toolCallId: "acp-call", title: "Read", rawInput: { path: "a" } },
+    { sessionUpdate: "tool_call_update", toolCallId: "acp-call", status: "in_progress" },
+    { sessionUpdate: "tool_call_update", toolCallId: "acp-call", status: "completed",
+      content: [{ type: "content", content: { type: "text", text: "found" } }] },
+    chunk("agent_message_chunk", "first "),
+    chunk("agent_message_chunk", "answer"),
+    chunk("user_message_chunk", "second question"),
+    chunk("agent_message_chunk", "second answer"),
+  ];
+  const replay = updates.map((update) => ({ method: "session/update", params: { sessionId: "s", update } }));
+  replay.push({ params: { sessionId: "other", update: chunk("user_message_chunk", "unrelated") } });
+  const turns = mapAcpReplayToTurns(replay, { sessionId: "s" });
+  assert.deepEqual(turns.map((turn) => turn.messages.map((m) => m.Content)), [
+    ["first question", "已处理 1s", "first answer"], ["second question", "已处理 1s", "second answer"],
+  ]);
+  const progress = turns[0].messages[1].Progress;
+  assert.equal(progress.Status, "completed");
+  assert.deepEqual(progress.Steps.map((s) => [s.kind, s.Content]), [
+    ["status", "look closer"], ["assistant_text", "checking"], ["tool", '{"path":"a"}'], ["tool_result", "found"],
+  ]);
+  assert.deepEqual(progress.Steps.slice(2).map((s) => s.CallID), ["acp-call", "acp-call"]);
+  assert.deepEqual(mapAcpReplayToTurns(updates, { sessionId: "s" }), turns);
 });
