@@ -130,38 +130,30 @@ function compactArgs(args) {
   }
 }
 
-function plannerProgress(step, base, progress) {
+function plannerProgress(step, add) {
   const thought = textContent(step.thinking);
-  if (thought.trim()) progress.push({
-    ...base, ID: base.ID + ":thinking", Kind: "status", Title: "Thinking", Detail: boundedDetail(thought),
-  });
+  if (thought.trim()) add({ Kind: "status", Title: "Thinking", Detail: boundedDetail(thought) });
   const content = textContent(step.content);
-  if (content.trim()) progress.push({
-    ...base, ID: base.ID + ":text", Kind: "assistant_text", Title: "Assistant", Detail: content,
-  });
-  for (const [ordinal, call] of (step.tool_calls ?? []).entries()) {
+  if (content.trim()) add({ Kind: "assistant_text", Title: "Assistant", Detail: content });
+  for (const call of step.tool_calls ?? []) {
     const tool = call.function ?? call;
-    const id = `${base.ID}:tool:${ordinal}`;
-    progress.push({
-      ...base, ID: id, Kind: "tool", CallID: callId(call) || id,
+    add({
+      Kind: "tool", CallID: callId(call), Status: call.status,
       Title: tool.name || call.tool_name || call.title || "Tool",
       Detail: compactArgs(tool.arguments ?? tool.args ?? tool.input ?? call.rawInput),
-      Status: progressStatus(call.status, base.Status),
     });
   }
   return content;
 }
 
-function resultProgress(step, base, progress) {
+function resultProgress(step, add) {
   const outputs = step.tool_outputs ?? step.tool_results ?? step.tool_result ?? step.tool_output ?? step.output ?? step.content;
   if (outputs == null && !callId(step)) return;
-  for (const [ordinal, output] of (Array.isArray(outputs) ? outputs : [outputs]).entries()) {
-    const id = `${base.ID}:result:${ordinal}`;
-    progress.push({
-      ...base, ID: id, Kind: "tool_result", CallID: callId(output) || callId(step) || id,
+  for (const output of Array.isArray(outputs) ? outputs : [outputs]) {
+    add({
+      Kind: "tool_result", CallID: callId(output) || callId(step), Status: output?.status,
       Title: output?.tool_name || step.tool_name || "Tool result",
       Detail: boundedDetail(toolText(output?.output ?? output?.content ?? output?.result ?? output)),
-      Status: progressStatus(output?.status, base.Status),
     });
   }
 }
@@ -190,21 +182,30 @@ function progressStatus(value, fallback) {
   return fallback;
 }
 
-function collectProgress(replies, turnId, startedAt, fallbackStatus = "completed") {
+function collectProgress(replies, turnId, startedAt, live = false) {
   const steps = [];
+  const ordinals = new Map();
   let visible = "";
   let lastPlannerText;
-  for (const [ordinal, reply] of replies.entries()) {
-    const base = {
-      ID: `${turnId}:step:${ordinal}`, Status: progressStatus(reply.status, fallbackStatus),
-      CreatedAt: stepTime(reply) || stepTime(reply, true) || startedAt,
-    };
+  for (const reply of replies) {
+    const status = progressStatus(reply.status, live ? "running" : "completed");
+    const createdAt = stepTime(reply) || stepTime(reply, true) || startedAt;
+    function add(fields) {
+      // ACP chunks and transcript rows can pack the same logical steps differently.
+      const key = fields.CallID ? fields.Kind + ":" + fields.CallID : (live ? "live:" : "") + fields.Kind;
+      const ordinal = ordinals.get(key) ?? 0;
+      ordinals.set(key, ordinal + 1);
+      const ID = `${turnId}:${key}:${ordinal}`;
+      const step = { ...fields, ID, Status: progressStatus(fields.Status, status), CreatedAt: createdAt };
+      if (step.CallID === "") step.CallID = ID;
+      steps.push(step);
+    }
     if (reply.type === "PLANNER_RESPONSE") {
-      lastPlannerText = plannerProgress(reply, base, steps);
+      lastPlannerText = plannerProgress(reply, add);
       if (lastPlannerText.trim()) visible = lastPlannerText;
-      if (reply.tool_outputs) resultProgress(reply, base, steps);
+      if (reply.tool_outputs) resultProgress(reply, add);
     } else if (reply.type === "GENERIC") {
-      resultProgress(reply, base, steps);
+      resultProgress(reply, add);
     }
   }
   return { steps, visible, lastPlannerText };
@@ -232,7 +233,7 @@ function matchingRun(run, sessionId, turnId, anchor, lastReply) {
 function mergeLiveSteps(steps, run, turnId, startedAt) {
   if (!run.steps?.length) return;
   const liveReplies = acpSteps(run.steps, run.sessionId);
-  const live = collectProgress(liveReplies, turnId + ":live", startedAt, "running");
+  const live = collectProgress(liveReplies, turnId, startedAt, true);
   const key = (step) => step.Kind + ":" + (step.CallID ?? step.Detail);
   const onDisk = new Map(steps.map((step) => [key(step), step]));
   for (const step of live.steps) {
@@ -247,8 +248,10 @@ function mergeLiveSteps(steps, run, turnId, startedAt) {
   }
 }
 
-function projectTurn({ index, anchor, replies }, sessionId, activeRun) {
-  const turn_id = `turn-${index}`;
+function projectTurn({ index, anchor, replies }, sessionId, activeRun, resolveIdentity) {
+  const native = { turn_id: `turn-${index}`, order_key: String(index).padStart(10, "0") };
+  const prompt = userText(anchor);
+  const { turn_id, order_key } = resolveIdentity?.(native, prompt) ?? native;
   const last = replies.at(-1) ?? anchor;
   const lastStatus = String(last.status ?? "").toUpperCase();
   const run = matchingRun(activeRun, sessionId, turn_id, anchor, replies.at(-1));
@@ -256,10 +259,10 @@ function projectTurn({ index, anchor, replies }, sessionId, activeRun) {
     || stepTime(last, true) || unknownTime;
   const updatedAt = stepTime(last, true) || stepTime(last) || startedAt;
   const messages = [{
-    ID: turn_id + ":user", Role: "user", Type: "text", Content: userText(anchor),
+    ID: turn_id + ":user", Role: "user", Type: "text", Content: prompt,
     Status: "completed", CreatedAt: startedAt, UpdatedAt: stepTime(anchor, true) || startedAt,
   }];
-  const turn = { session_id: sessionId, turn_id, order_key: String(index).padStart(10, "0"), messages };
+  const turn = { session_id: sessionId, turn_id, order_key, messages };
   const runStatus = String(run?.status ?? "").toUpperCase();
   const running = runningSteps.has(lastStatus) || activeStates.has(runStatus);
   const failed = failedStates.has(lastStatus) || failedStates.has(runStatus);
@@ -287,7 +290,7 @@ function projectTurn({ index, anchor, replies }, sessionId, activeRun) {
   return turn;
 }
 
-function buildTurnsFromSteps(steps, { sessionId, activeRun } = {}) {
+function buildTurnsFromSteps(steps, { sessionId, activeRun, resolveIdentity } = {}) {
   // Writers can append a later version of a step or rewrite the file in place.
   const byIndex = new Map();
   for (const [position, step] of steps.entries()) {
@@ -298,7 +301,7 @@ function buildTurnsFromSteps(steps, { sessionId, activeRun } = {}) {
     if (isUserStep(step)) groups.push({ index: step.step_index ?? index, anchor: step, replies: [] });
     else if (groups.length) groups.at(-1).replies.push(step);
   }
-  return groups.map((group, i) => projectTurn(group, sessionId, i === groups.length - 1 ? activeRun : null));
+  return groups.map((group, i) => projectTurn(group, sessionId, i === groups.length - 1 ? activeRun : null, resolveIdentity));
 }
 
 const replayChunks = new Map([
@@ -352,6 +355,7 @@ function mapAcpReplayToTurns(replayEvents, { sessionId } = {}) {
 
 module.exports = {
   stripUserRequestEnvelope,
+  normalizedPrompt,
   parseTranscriptFile,
   buildTurnsFromSteps,
   mapAcpReplayToTurns,

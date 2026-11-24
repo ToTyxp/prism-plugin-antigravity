@@ -3,7 +3,7 @@
 const fs = require("fs");
 const path = require("path");
 const { createHash } = require("crypto");
-const { parseTranscriptFile, buildTurnsFromSteps, mapAcpReplayToTurns } = require("./history_mapper");
+const { parseTranscriptFile, buildTurnsFromSteps, mapAcpReplayToTurns, normalizedPrompt } = require("./history_mapper");
 
 function fileStamp(file) {
   try {
@@ -62,6 +62,45 @@ function turnHash(turn) {
   return createHash("sha256").update(JSON.stringify(turn)).digest("hex");
 }
 
+function replayIdentities(replay) {
+  const byPrompt = new Map();
+  const identities = replay.map(({ turn_id, order_key }) => ({ turn_id, order_key }));
+  const replayIds = new Set();
+  const orderKeys = new Set();
+  for (let i = replay.length - 1; i >= 0; i--) {
+    const turn = replay[i];
+    const prompt = normalizedPrompt(turn.messages[0].Content);
+    if (!byPrompt.has(prompt)) byPrompt.set(prompt, []);
+    byPrompt.get(prompt).push(i);
+    replayIds.add(turn.turn_id);
+    orderKeys.add(turn.order_key);
+  }
+  const byNativeId = new Map();
+  let next = 0;
+  return (native, prompt) => {
+    if (byNativeId.has(native.turn_id)) return byNativeId.get(native.turn_id);
+    const matches = byPrompt.get(normalizedPrompt(prompt));
+    while (matches?.length && matches.at(-1) < next) matches.pop();
+    const i = matches?.pop();
+    let identity;
+    if (i != null) {
+      identity = identities[i];
+      next = i + 1;
+    } else {
+      // A replay event ordinal can coincide with an unrelated transcript step index.
+      const turn_id = replayIds.has(native.turn_id) ? "transcript-" + native.turn_id : native.turn_id;
+      const previous = identities[next - 1]?.order_key;
+      let order_key = native.order_key;
+      if (orderKeys.has(order_key) || (previous && order_key <= previous)) {
+        order_key = (previous ?? identities.at(-1).order_key) + ":" + native.order_key;
+      }
+      identity = { turn_id, order_key };
+    }
+    byNativeId.set(native.turn_id, identity);
+    return identity;
+  };
+}
+
 function createTranscriptWatcher({ getTranscriptPath, getTranscriptFullPath, pollIntervalMs = 200 }) {
   const sessions = new Map();
   const streams = new Set();
@@ -102,6 +141,7 @@ function createTranscriptWatcher({ getTranscriptPath, getTranscriptFullPath, pol
     let unsubscribe;
     let wake;
     let interruptRead;
+    let resolveIdentity;
 
     function stop() {
       if (stopped) return;
@@ -129,11 +169,14 @@ function createTranscriptWatcher({ getTranscriptPath, getTranscriptFullPath, pol
     async function project(snapshot) {
       if (snapshot.byteOffset === 0) return [];
       const activeRun = await readWhileOpen(getActiveRun?.(sessionId));
-      return stopped ? [] : buildTurnsFromSteps(snapshot.steps, { sessionId, activeRun });
+      return stopped ? [] : buildTurnsFromSteps(snapshot.steps, { sessionId, activeRun, resolveIdentity });
     }
 
     function turnEvent(turn, source, revision) {
-      return { stream_id: streamId, type: "turn", source, operation: revision === 1 ? "append" : "replace", revision, turn };
+      return {
+        stream_id: streamId, type: "turn", source, operation: revision === 1 ? "append" : "replace",
+        revision, turn: { ...turn, revision },
+      };
     }
 
     async function* initialPage(highWatermark, seen) {
@@ -143,6 +186,7 @@ function createTranscriptWatcher({ getTranscriptPath, getTranscriptFullPath, pol
         const replay = await readWhileOpen(fallbackReplay()) ?? [];
         if (stopped) return;
         turns = replay[0]?.turn_id ? replay : mapAcpReplayToTurns(replay, { sessionId });
+        if (live && turns.length) resolveIdentity = replayIdentities(turns);
       } else {
         turns = await project(highWatermark);
       }

@@ -330,7 +330,7 @@ function watcherFor(t, { file, fullPath }) {
 }
 
 function eventFields(event) {
-  return [event.stream_id, event.type, event.source, event.operation, event.revision, event.turn.turn_id];
+  return [event.stream_id, event.type, event.source, event.operation, event.turn.revision, event.turn.turn_id];
 }
 
 test("the initial page ends before post-watermark replacements and appends", { timeout: 3000 }, async (t) => {
@@ -440,6 +440,52 @@ test("replay is initial-only when the transcript appears during an asynchronous 
   await stream.return();
   assert.equal((await next).done, true);
   assert.equal(fallbackReplay.mock.callCount(), 1);
+});
+
+test("transcript handoff keeps ordered replay identities for repeated prompts and skips unchanged turns", { timeout: 3000 }, async (t) => {
+  const paths = fixture(t);
+  const watcher = watcherFor(t, paths);
+  const replay = mapAcpReplayToTurns([
+    chunk("user_message_chunk", "same prompt"), chunk("agent_thought_chunk", "thinking"),
+    chunk("agent_message_chunk", "checking"),
+    { sessionUpdate: "tool_call", toolCallId: "c", title: "read", rawInput: { file: "a" } },
+    { sessionUpdate: "tool_call_update", toolCallId: "c", status: "completed", rawOutput: "output" },
+    chunk("agent_message_chunk", "first answer"), chunk("user_message_chunk", "same prompt"),
+    chunk("agent_message_chunk", "replayed answer"),
+  ], { sessionId: "s" });
+  const stream = watcher.createHistoryStream({
+    sessionId: "s", streamId: "handoff", live: true, fallbackReplay: () => replay,
+  });
+  const second = (await stream.next()).value.turn;
+  const first = (await stream.next()).value.turn;
+  assert.deepEqual([first.turn_id, second.turn_id], ["turn-0", "turn-6"]);
+  assert.equal((await stream.next()).value.type, "page_end");
+
+  fs.writeFileSync(paths.file, jsonl(
+    { step_index: 0, type: "SYSTEM_MESSAGE" }, user(1, "<USER_REQUEST>\nsame prompt\n</USER_REQUEST>"),
+    { ...planner(2, "checking"), thinking: "thinking", tool_calls: [{ id: "c", name: "read", args: { file: "a" } }],
+      tool_outputs: [{ call_id: "c", output: "output" }] },
+    planner(3, "first answer"), user(4, "same   prompt"), planner(5, "answer on disk"), user(6, "new prompt"),
+  ));
+  watcher.notifyLiveUpdate("s");
+  const changed = (await stream.next()).value;
+  assert.deepEqual(eventFields(changed), ["handoff", "turn", "live", "replace", 2, second.turn_id]);
+  assert.equal(changed.turn.order_key, second.order_key);
+  assert.deepEqual(changed.turn.messages.map((m) => m.ID), second.messages.map((m) => m.ID));
+  assert.equal(changed.turn.messages[2].Content, "answer on disk");
+  const added = (await stream.next()).value;
+  assert.equal(added.operation, "append");
+  assert.equal(added.turn.revision, 1);
+  assert.equal(added.turn.messages[0].Content, "new prompt");
+  assert.ok(![first.turn_id, second.turn_id].includes(added.turn.turn_id));
+  assert.ok(added.turn.order_key > second.order_key);
+
+  fs.appendFileSync(paths.file, jsonl(planner(5, "corrected")));
+  watcher.notifyLiveUpdate("s");
+  const corrected = (await stream.next()).value;
+  assert.deepEqual(eventFields(corrected), ["handoff", "turn", "live", "replace", 3, second.turn_id]);
+  assert.equal(corrected.turn.messages[2].Content, "corrected");
+  await stream.return();
 });
 
 test("stat polling observes late directories, full-file hydration and transcript rotation", { timeout: 3000 }, async (t) => {
