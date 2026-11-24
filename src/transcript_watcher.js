@@ -62,6 +62,21 @@ function turnHash(turn) {
   return createHash("sha256").update(JSON.stringify(turn)).digest("hex");
 }
 
+function captureSnapshot(read, pending) {
+  try {
+    const snapshot = read();
+    const previous = pending.at(-1);
+    if (previous && previous.inode === snapshot.inode && previous.byteOffset <= snapshot.byteOffset) {
+      pending[pending.length - 1] = snapshot;
+    } else {
+      pending.push(snapshot);
+    }
+  } catch (error) {
+    // Deliver read failures through the iterator, outside the filesystem callback.
+    pending.push({ error });
+  }
+}
+
 function replayIdentities(replay) {
   const byPrompt = new Map();
   const identities = replay.map(({ turn_id, order_key }) => ({ turn_id, order_key }));
@@ -204,9 +219,11 @@ function createTranscriptWatcher({ getTranscriptPath, getTranscriptFullPath, pol
 
     async function* events() {
       if (closed || stopped || signal?.aborted) return;
-      // A dirty bit coalesces notifications while the reader is paused at any yield.
       let dirty = true;
+      let capture;
+      const pending = [];
       unsubscribe = watchSession(sessionId, () => {
+        capture?.();
         dirty = true;
         wake?.();
       });
@@ -217,6 +234,7 @@ function createTranscriptWatcher({ getTranscriptPath, getTranscriptFullPath, pol
         const { file, fullPath } = sessions.get(sessionId);
         const read = () => parseTranscriptFile(file, { fullPath });
         const seen = new Map();
+        if (live) capture = () => captureSnapshot(read, pending);
         yield* initialPage(read(), seen);
         if (stopped) return;
         if (!live) {
@@ -225,14 +243,19 @@ function createTranscriptWatcher({ getTranscriptPath, getTranscriptFullPath, pol
           return;
         }
         yield { stream_id: streamId, type: "page_end" };
+        capture = undefined;
 
         while (!stopped) {
-          if (!dirty) await new Promise((resolve) => { wake = resolve; });
-          wake = undefined;
-          if (stopped) return;
-          dirty = false;
-          // Reconcile complete snapshots: a rewrite or an active-run update can change a turn even at the same H.
-          const snapshot = read();
+          // Drain observed inodes in order before rescanning the current path.
+          let snapshot = pending.shift();
+          if (!snapshot) {
+            if (!dirty) await new Promise((resolve) => { wake = resolve; });
+            wake = undefined;
+            if (stopped) return;
+            dirty = false;
+            snapshot = read();
+          }
+          if (snapshot.error) throw snapshot.error;
           if (!snapshot.exists) continue;
           for (const turn of await project(snapshot)) {
             if (stopped) return;

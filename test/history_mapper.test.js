@@ -365,6 +365,28 @@ test("the initial page ends before post-watermark replacements and appends", { t
   await stream.return();
 });
 
+test("a rotation while the initial page is paused delivers the observed post-watermark turn first", { timeout: 3000 }, async (t) => {
+  const paths = fixture(t);
+  const watcher = watcherFor(t, paths);
+  const post = jsonl(user(4, "arrived on the old inode"), planner(5, "finished before rotation"));
+  fs.writeFileSync(paths.file, jsonl(user(0, "first"), user(2, "latest")) + post.slice(0, 10));
+  const stream = watcher.createHistoryStream({ sessionId: "s", streamId: "rotate", live: true });
+  assert.deepEqual(eventFields((await stream.next()).value), ["rotate", "turn", "initial", "append", 1, "turn-2"]);
+  fs.appendFileSync(paths.file, post.slice(10) + JSON.stringify(user(6, "unterminated")));
+  watcher.notifyLiveUpdate("s");
+  fs.renameSync(paths.file, path.join(paths.dir, "old.jsonl"));
+  fs.writeFileSync(paths.file, jsonl(user(8, "replacement file")));
+  watcher.notifyLiveUpdate("s");
+
+  assert.deepEqual(eventFields((await stream.next()).value), ["rotate", "turn", "initial", "append", 1, "turn-0"]);
+  assert.deepEqual((await stream.next()).value, { stream_id: "rotate", type: "page_end" });
+  const captured = (await stream.next()).value;
+  assert.deepEqual(eventFields(captured), ["rotate", "turn", "live", "append", 1, "turn-4"]);
+  assert.equal(captured.turn.messages[2].Content, "finished before rotation");
+  assert.deepEqual(eventFields((await stream.next()).value), ["rotate", "turn", "live", "append", 1, "turn-8"]);
+  await stream.return();
+});
+
 test("non-live pages clamp the window, emit newest first and finish with end", async (t) => {
   const paths = fixture(t);
   const watcher = watcherFor(t, paths);
