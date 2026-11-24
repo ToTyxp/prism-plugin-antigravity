@@ -307,6 +307,24 @@ test("a rejected ACP prompt reports its reason on the wire and on retry after re
   assert.equal(f.audit().filter((row) => row.method === "session/prompt").length, 1);
 });
 
+test("cancelling a history stream queued behind approval skips its ACP replay", async (t) => {
+  const f = fixture(t);
+  const bridge = startBridge(f);
+  const { rpc, history } = bridge;
+  const { session, receipt } = await rpc("startSessionWithMessage", { message: message("held", "approval during history") });
+  const open = (stream_id) => rpc("readHistoryStream", { session, request: { stream_id, limit: 1, live: false } });
+  await open("queued");
+  await rpc("listSessions");
+  assert.equal((await rpc("readStatus", { session })).approval_blocked, true);
+  await rpc("cancelHistoryStream", { stream_id: "queued" });
+  await rpc("interrupt", { session, task_id: receipt.native_message_id });
+  assert.equal((await rpc("waitForRun", { session })).status, "cancelled");
+  await open("next");
+  await history("next", (e) => e.type === "end");
+  assert.deepEqual(f.audit().filter((row) => row.method === "session/load").map((row) => row.sid), [session.native_session_id]);
+  await bridge.close();
+});
+
 test("stdio history pages, desktop replacements, cancellation and ACP replay", async (t) => {
   const f = fixture(t);
   const bridge = startBridge(f);

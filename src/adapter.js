@@ -493,7 +493,7 @@ function createAntigravityAdapter(options = {}) {
       getActiveRun: () => acpClient.getActiveRun(sessionId),
       fallbackReplay: async () => {
         ensureOpen();
-        const loaded = await acpClient.loadSession({ sessionId, cwd });
+        const loaded = await acpClient.loadSession({ sessionId, cwd, signal });
         loadedSessions.set(sessionId, Promise.resolve());
         return mapAcpReplayToTurns(loaded.replayEvents, { sessionId });
       },

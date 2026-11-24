@@ -348,6 +348,36 @@ if (require.main === module) {
     assert.equal(f.audit().filter((e) => e.method === "session/prompt").length, 2);
   });
 
+  test("aborting a history stream skips its queued ACP load", { timeout: timeoutMs }, async (t) => {
+    const f = fixture(t);
+    const acpClient = fixtureClient(f);
+    const adapter = startAdapter(f, { acpClient });
+    const { Session, Receipt } = await adapter.startSessionWithMessage({
+      Message: { PrismMessageID: "held", Text: "approval during history" },
+    });
+    const queued = Promise.withResolvers();
+    const load = acpClient.loadSession;
+    t.mock.method(acpClient, "loadSession", (params) => {
+      const pending = load(params);
+      queued.resolve(params);
+      return pending;
+    });
+    const controller = new AbortController();
+    const reading = adapter.readHistoryStream(Session, { stream_id: "cancelled" }, controller.signal).next();
+    const params = await queued.promise;
+    await adapter.listSessions(); // The prompt still owns the session while the load is queued.
+    assert.equal(adapter.readStatus(Session).status, "waiting_approval");
+    controller.abort();
+    assert.equal((await reading).done, true);
+    await adapter.interrupt(Session, Receipt.NativeMessageID);
+    await adapter.waitForRun(Session, Receipt.NativeMessageID);
+
+    const events = await Array.fromAsync(adapter.readHistoryStream(Session, { stream_id: "next" }));
+    assert.deepEqual(events.map((event) => event.type), ["turn", "end"]);
+    assert.deepEqual(f.audit().filter((e) => e.method === "session/load").map((e) => e.sid), [Session.NativeSessionID]);
+    assert.equal(params.signal, controller.signal);
+  });
+
   test("probe CLI returns sanitized counts and makes only read-only ACP requests", (t) => {
     const f = fixture(t);
     for (const mode of [[], ["--history"], ["--no-history"]]) {
