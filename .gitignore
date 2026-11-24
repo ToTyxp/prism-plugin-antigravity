@@ -1,0 +1,10 @@
+node_modules/
+dist/
+build/
+.gradle/
+local.properties
+*.apk
+.DS_Store
+.env
+.env.*
+!.env.example
