@@ -73,6 +73,19 @@ test("truncated steps hydrate by step index or physical line and wait for comple
   assert.match(evidence, /step_index=8/);
 });
 
+test("a newer full-file version cannot complete a compact step before its newline", (t) => {
+  const { file, fullPath } = fixture(t);
+  const anchor = user(1, "request");
+  const running = planner(2, "in progress", "RUNNING");
+  const completed = planner(2, "finished");
+  const compact = (step) => ({ ...step, content: "…", truncated_fields: ["content"] });
+  fs.writeFileSync(file, jsonl(anchor, compact(running)) + JSON.stringify(compact(completed)));
+  fs.writeFileSync(fullPath, jsonl(anchor, running, completed));
+  assert.deepEqual(parseTranscriptFile(file, { fullPath }).steps, [anchor, running]);
+  fs.appendFileSync(file, "\n");
+  assert.deepEqual(parseTranscriptFile(file, { fullPath }).steps, [anchor, running, completed]);
+});
+
 test("visibility looks only at user input, including USER_EXPLICIT entries", (t) => {
   const { file } = fixture(t);
   fs.writeFileSync(file, jsonl(
@@ -138,11 +151,30 @@ test("an active run affects only the latest user turn, and empty and failed turn
     assert.deepEqual(lengths(turns), [3, 2]);
     assert.equal(turns[1].messages[1].Content, "pending");
   }
+  for (const binding of [{ turn_id: "turn-0" }, { sessionId: "another-session" }]) {
+    assert.deepEqual(lengths(buildTurnsFromSteps(entries, { sessionId: "s", activeRun: { status: "active", ...binding } })), [3, 1]);
+  }
   const failure = (reply) => buildTurnsFromSteps([...entries, reply]).at(-1).messages;
   assert.deepEqual(failure(planner(3, "", "FAILED")).map((m) => m.Status), [undefined, "failed"]);
   assert.deepEqual(failure(planner(3, "partial answer", "FAILED")).map((m) => m.Status), [undefined, "failed", "failed"]);
   assert.deepEqual(failure({ ...planner(3, "intermediate"), tool_calls: [{ id: "c" }] }).map((m) => m.Type),
     ["text", "progress"]);
+});
+
+test("a failed empty response keeps earlier assistant text and tool output in progress", () => {
+  const [turn] = buildTurnsFromSteps([
+    user("0042", "request"),
+    { ...planner(43, ""), tool_calls: [{ id: "c", name: "read", input: "file" }] },
+    { step_index: 44, type: "GENERIC", call_id: "c", output: "file contents" },
+    planner(45, "checking the result"), planner(46, "", "FAILED"),
+  ]);
+  assert.equal(turn.turn_id, "turn-0042");
+  assert.equal(turn.order_key, "0000000042");
+  assert.deepEqual(turn.messages.map((m) => m.Type), ["text", "progress"]);
+  assert.equal(turn.messages[1].Status, "failed");
+  assert.deepEqual(turn.messages[1].Progress.Steps.map((s) => [s.kind, s.Content]), [
+    ["tool", "file"], ["tool_result", "file contents"], ["assistant_text", "checking the result"],
+  ]);
 });
 
 function chunk(sessionUpdate, text) {

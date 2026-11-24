@@ -60,9 +60,11 @@ function parseTranscriptFile(transcriptPath, { fullPath } = {}) {
     let replacement;
     if (full && Array.isArray(step.truncated_fields)) {
       const sameLine = full.records[line];
-      replacement = byIndex.get(String(step.step_index));
-      if (!replacement && (step.step_index == null || sameLine?.step_index == null)) {
+      const index = String(step.step_index);
+      if (sameLine && (step.step_index == null || String(sameLine.step_index) === index)) {
         replacement = sameLine;
+      } else {
+        replacement = byIndex.get(index) ?? (sameLine?.step_index == null ? sameLine : null);
       }
     }
     if (replacement) {
@@ -118,14 +120,14 @@ function plannerProgress(step, progress) {
     const name = tool.name ?? call.tool_name ?? call.title ?? "";
     progress.push({
       kind: "tool", CallID: callId(call), Name: name,
-      Content: toolText(tool.arguments ?? tool.args ?? call.rawInput ?? name),
+      Content: toolText(tool.arguments ?? tool.args ?? tool.input ?? call.rawInput ?? name),
     });
   }
   return content;
 }
 
 function resultProgress(step, progress) {
-  const outputs = step.tool_outputs ?? step.tool_results ?? step.tool_result ?? step.tool_output ?? step.content;
+  const outputs = step.tool_outputs ?? step.tool_results ?? step.tool_result ?? step.tool_output ?? step.output ?? step.content;
   if (outputs == null && !callId(step)) return;
   for (const output of Array.isArray(outputs) ? outputs : [outputs]) {
     progress.push({
@@ -153,28 +155,32 @@ function projectTurn({ index, anchor, replies }, sessionId, activeRun) {
   const turn = { session_id: sessionId, turn_id, order_key: String(index).padStart(10, "0"), messages };
   const last = replies.at(-1) ?? anchor;
   const lastStatus = String(last.status ?? "").toUpperCase();
-  const runStatus = String(activeRun?.status ?? "").toUpperCase();
+  const runTurn = activeRun?.turn_id ?? activeRun?.turnId;
+  const runSession = activeRun?.session_id ?? activeRun?.sessionId;
+  const run = (runTurn == null || runTurn === turn_id) && (sessionId == null || runSession == null || runSession === sessionId)
+    ? activeRun : null;
+  const runStatus = String(run?.status ?? "").toUpperCase();
   const running = runningSteps.has(lastStatus) || activeStates.has(runStatus);
   const failed = failedStates.has(lastStatus) || failedStates.has(runStatus);
   const steps = [];
   let visible = "";
-  let hasPlanner = false;
+  let lastPlannerText;
   for (const reply of replies) {
     if (reply.type === "PLANNER_RESPONSE") {
-      hasPlanner = true;
-      const content = plannerProgress(reply, steps);
-      if (content.trim()) visible = content;
+      lastPlannerText = plannerProgress(reply, steps);
+      if (lastPlannerText.trim()) visible = lastPlannerText;
     } else if (reply.type === "GENERIC") {
       resultProgress(reply, steps);
     }
   }
-  if (!running && !failed && !hasPlanner && !steps.length) return turn;
+  if (!running && !failed && lastPlannerText === undefined && !steps.length) return turn;
 
-  const finalText = !running && steps.at(-1)?.kind === "assistant_text" ? steps.pop().Content : "";
+  const hasFinal = !running && lastPlannerText?.trim() && steps.at(-1)?.kind === "assistant_text";
+  const finalText = hasFinal ? steps.pop().Content : "";
   const status = running ? "running" : failed || !finalText ? "failed" : "completed";
   const startedAt = stepTime(anchor) || stepTime(replies[0] ?? anchor);
   const progress = { Status: status, StartedAt: startedAt, Steps: steps };
-  let content = activeRun?.currentVisibleText ?? visible;
+  let content = run?.currentVisibleText ?? visible;
   if (!running) {
     progress.CompletedAt = stepTime(last, true) || startedAt;
     content = formatDurationZh(Date.parse(progress.CompletedAt) - Date.parse(startedAt));
@@ -192,7 +198,7 @@ function buildTurnsFromSteps(steps, { sessionId, activeRun } = {}) {
   }
   const groups = [];
   for (const [index, step] of [...byIndex].sort(([a], [b]) => a - b)) {
-    if (isUserStep(step)) groups.push({ index, anchor: step, replies: [] });
+    if (isUserStep(step)) groups.push({ index: step.step_index ?? index, anchor: step, replies: [] });
     else if (groups.length) groups.at(-1).replies.push(step);
   }
   return groups.map((group, i) => projectTurn(group, sessionId, i === groups.length - 1 ? activeRun : null));
