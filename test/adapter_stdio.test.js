@@ -141,13 +141,15 @@ test("v4 probe, discovery, attach, draft controls and persistent first-message i
   assert.equal(started.visibility.visible, true);
   assert.match(started.visibility.evidence, /ACP accepted/);
   await assert.rejects(one.rpc("controlDraft", draft), /draft_stale/);
+  assert.deepEqual(await one.rpc("startDraftWithMessage", { ...draft, message: msg }), started);
+  await assert.rejects(one.rpc("startDraftWithMessage", { ...draft, message: message("different", "another turn") }), /draft_stale/);
   await one.close();
 
   const two = startBridge(f);
   const replay = { message: msg };
   assert.deepEqual(await two.rpc("startSessionWithMessage", replay), started);
-  await two.rpc("openDraft", draft);
   assert.deepEqual(await two.rpc("startDraftWithMessage", { ...draft, ...replay }), started);
+  await assert.rejects(two.rpc("startDraftWithMessage", { draft_id: "unknown", ...replay }), /draft_stale/);
   assert.deepEqual(await two.rpc("send", { session: started.session, message: msg }), started.receipt);
   assert.match((await two.rpc("verifyVisibility", { session: started.session, marker: "first turn" })).evidence, /ACP accepted/);
   assert.equal((await two.rpc("verifyVisibility", { session: desktop, marker: msg.text })).visible, false);
@@ -283,7 +285,9 @@ test("a rejected ACP prompt reports its reason on the wire and on retry after re
   const f = fixture(t);
   const one = startBridge(f);
   const msg = message("rejected", "approval then reject");
-  const { session, receipt } = await one.rpc("startSessionWithMessage", { message: msg });
+  const draft = { draft_id: "refused-draft", message: msg };
+  await one.rpc("openDraft", { draft_id: draft.draft_id });
+  const { session, receipt } = await one.rpc("startDraftWithMessage", draft);
   await one.rpc("subscribe", { session, subscription_id: "rejection" });
   const event = await one.pluginEvent("rejection", "approval.required");
   await one.rpc("resolveApproval", { session, approval_request_id: event.payload.approval.approval_request_id, action_id: "allow" });
@@ -298,6 +302,7 @@ test("a rejected ACP prompt reports its reason on the wire and on retry after re
   }
   await assert.rejects(two.rpc("send", { session, message: msg }), /prompt failed/);
   await assert.rejects(two.rpc("startSessionWithMessage", { message: msg }), /prompt failed/);
+  await assert.rejects(two.rpc("startDraftWithMessage", draft), /prompt failed/);
   await two.close();
   assert.equal(f.audit().filter((row) => row.method === "session/prompt").length, 1);
 });

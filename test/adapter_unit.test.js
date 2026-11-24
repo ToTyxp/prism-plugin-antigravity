@@ -224,7 +224,9 @@ if (require.main === module) {
     const store = createDedupeStore({ filePath: config.dedupeFilePath });
     const adapter = startAdapter(f);
     const Message = { PrismMessageID: "refused", Text: "approval then reject" };
-    const { Session, Receipt } = await adapter.startSessionWithMessage({ Message });
+    const draft = { DraftID: "refused-draft", Message };
+    adapter.openDraft(draft);
+    const { Session, Receipt } = await adapter.startDraftWithMessage(draft);
     assert.equal(Receipt.Accepted, true);
     await adapter.listSessions();
     await adapter.resolveApproval({ ApprovalRequestID: adapter.readDetail(Session).approval.approval_request_id, ActionID: "allow" });
@@ -250,6 +252,7 @@ if (require.main === module) {
       const reason = { message: "prompt failed" };
       await assert.rejects(instance.send(Session, Message), reason);
       await assert.rejects(instance.startSessionWithMessage({ Message }), reason);
+      await assert.rejects(instance.startDraftWithMessage(draft), reason);
       instance.openDraft({ DraftID: "retry" });
       await assert.rejects(instance.startDraftWithMessage({ DraftID: "retry", Message }), reason);
       assert.deepEqual(await instance.send(independent, Message), otherReceipt);
@@ -313,6 +316,36 @@ if (require.main === module) {
     adapter.openDraft(req);
     await assert.rejects(adapter.startDraftWithMessage(req), /PrismMessageID/);
     assert.equal(adapter.controlDraft(req).DraftID, req.DraftID);
+  });
+
+  test("exact draft retries recover consumed receipts in memory and after restart", async (t) => {
+    const f = fixture(t);
+    const adapter = startAdapter(f);
+    const draft = { DraftID: "first", Message: { PrismMessageID: "one", Text: "first message" } };
+    adapter.openDraft(draft);
+    const first = await adapter.startDraftWithMessage(draft);
+
+    // The plain start wins the write. Joining it from a draft must bind that receipt too.
+    const other = { DraftID: "second", Message: { PrismMessageID: "two", Text: "second message" } };
+    adapter.openDraft(other);
+    const [second, joined] = await Promise.all([
+      adapter.startSessionWithMessage(other), adapter.startDraftWithMessage(other),
+    ]);
+    assert.deepEqual(joined, second);
+    const store = createDedupeStore({ filePath: resolveConfig(f.env).dedupeFilePath });
+    for (const req of [draft, other]) assert.equal(store.get(req.Message.PrismMessageID).draft_id, req.DraftID);
+    adapter.openDraft({ DraftID: "another" });
+    await assert.rejects(adapter.startDraftWithMessage({ ...draft, DraftID: "another" }), /already belongs to another draft/);
+    const stale = { message: "draft_stale: draft not found or expired" };
+    for (const instance of [adapter, startAdapter(f)]) {
+      assert.deepEqual(await instance.startDraftWithMessage(draft), first);
+      assert.deepEqual(await instance.startDraftWithMessage(other), second);
+      await assert.rejects(instance.startDraftWithMessage({ ...draft, Message: other.Message }), stale);
+      await assert.rejects(instance.startDraftWithMessage({ ...draft, DraftID: "unknown" }), stale);
+      assert.throws(() => instance.controlDraft(draft), stale);
+    }
+    assert.equal(f.audit().filter((e) => e.method === "session/new").length, 2);
+    assert.equal(f.audit().filter((e) => e.method === "session/prompt").length, 2);
   });
 
   test("probe CLI returns sanitized counts and makes only read-only ACP requests", (t) => {

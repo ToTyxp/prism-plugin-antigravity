@@ -16,9 +16,14 @@ const RECENT_RUNS_PER_SESSION = 32;
 const TRANSCRIPT_GRACE_MS = 250;
 const RPC_REQUEST_CANCELLED = -32800;
 
+function trimmed(value) {
+  return typeof value === "string" ? value.trim() : "";
+}
+
 function required(value, field) {
-  if (typeof value !== "string" || !value.trim()) throw new Error(`${field} is required`);
-  return value.trim();
+  const text = trimmed(value);
+  if (!text) throw new Error(`${field} is required`);
+  return text;
 }
 
 function sessionID(session) {
@@ -123,8 +128,7 @@ function createAntigravityAdapter(options = {}) {
     return { DraftID: draftID, Cwd: cwd, Controls: {}, DraftFingerprint: fingerprint };
   }
 
-  function getDraft(req) {
-    const id = typeof req?.DraftID === "string" ? req.DraftID.trim() : "";
+  function getDraft(id) {
     const draft = drafts.get(id);
     if (!draft || Date.now() - draft.openedAt > DRAFT_TTL_MS) {
       drafts.delete(id);
@@ -134,7 +138,7 @@ function createAntigravityAdapter(options = {}) {
   }
 
   function controlDraft(req) {
-    const draft = getDraft(req);
+    const draft = getDraft(trimmed(req?.DraftID));
     if (req.Action && !["describe", "noop"].includes(req.Action)) throw new Error("unsupported_draft_action");
     return { DraftID: draft.draftID, Cwd: draft.cwd, Controls: {} };
   }
@@ -379,7 +383,7 @@ function createAntigravityAdapter(options = {}) {
     return loading;
   }
 
-  async function deliver(session, cwd, message, id) {
+  async function deliver(session, cwd, message, id, draftID) {
     ensureOpen();
     if (!session) {
       const { sessionId } = await acpClient.newSession({ cwd });
@@ -403,6 +407,7 @@ function createAntigravityAdapter(options = {}) {
     const marker = message.Text?.trim() ? message.Text : id;
     let evidence = transcriptEvidence(sid, marker);
     const result = {
+      ...(draftID ? { draft_id: draftID } : {}),
       Session: session,
       Receipt: {
         NativeMessageID: run.runId, CanonicalNativeSessionID: sid, CanonicalNativeThreadID: sid,
@@ -422,7 +427,7 @@ function createAntigravityAdapter(options = {}) {
     return submissionResult(run.record);
   }
 
-  async function submit(session, cwd, message) {
+  async function submit(session, cwd, message, draftID) {
     const id = required(message?.PrismMessageID, "Message.PrismMessageID");
     const prior = dedupeStore.get(id);
     // SDK dispatch is concurrent. Claim the ID before another RPC can allocate a session.
@@ -430,7 +435,7 @@ function createAntigravityAdapter(options = {}) {
     if (pending) {
       const result = await pending;
       if (!session || result.Session.NativeSessionID === session.NativeSessionID) return result;
-      return submit(session, cwd, message);
+      return submit(session, cwd, message, draftID);
     }
     const saved = sessionRecord(prior, session?.NativeSessionID);
     if (saved?.Receipt || saved?.rejected) {
@@ -439,7 +444,7 @@ function createAntigravityAdapter(options = {}) {
       return result;
     }
     if (message.Text != null && typeof message.Text !== "string") throw new Error("Message.Text must be a string");
-    const operation = deliver(session || prior?.Session, cwd, message, id)
+    const operation = deliver(session || prior?.Session, cwd, message, id, draftID)
       .finally(() => submissions.delete(id));
     submissions.set(id, operation);
     return operation;
@@ -450,12 +455,24 @@ function createAntigravityAdapter(options = {}) {
   }
 
   async function startDraftWithMessage(req) {
-    const draft = getDraft(req);
-    const id = required(req.Message?.PrismMessageID, "Message.PrismMessageID");
+    const draftID = trimmed(req?.DraftID);
+    const id = trimmed(req?.Message?.PrismMessageID);
+    const saved = id && dedupeStore.get(id);
+    if (draftID && saved?.Receipt && saved.draft_id === draftID && !drafts.get(draftID)?.starting) {
+      const result = submissionResult(saved);
+      drafts.delete(draftID);
+      return result;
+    }
+    const draft = getDraft(draftID);
+    if (!id) throw new Error("Message.PrismMessageID is required");
     if (draft.starting && draft.starting !== id) throw new Error("draft_busy");
     draft.starting = id;
     try {
-      const result = await startSessionWithMessage({ ...req, Cwd: req.Cwd || draft.cwd });
+      const result = await submit(null, req.Cwd || draft.cwd, req.Message, draftID);
+      // A concurrent startSessionWithMessage can own the initial receipt write.
+      const boundDraft = dedupeStore.get(id)?.draft_id;
+      if (boundDraft && boundDraft !== draftID) throw new Error("PrismMessageID already belongs to another draft");
+      if (!boundDraft) dedupeStore.set(id, { draft_id: draftID });
       if (drafts.get(draft.draftID) === draft) drafts.delete(draft.draftID);
       return result;
     } finally {
