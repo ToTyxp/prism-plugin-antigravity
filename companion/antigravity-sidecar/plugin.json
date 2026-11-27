@@ -1,0 +1,6 @@
+{
+  "name": "prism-antigravity-bridge",
+  "displayName": "Prism Antigravity Bridge",
+  "version": "0.1.0",
+  "description": "Connects Prism Hub to the running Antigravity desktop process."
+}

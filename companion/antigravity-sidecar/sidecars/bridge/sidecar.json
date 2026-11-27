@@ -1,0 +1,7 @@
+{
+  "command": "node",
+  "args": ["bridge.mjs"],
+  "restart_policy": "always",
+  "display_name": "Prism Antigravity Bridge",
+  "description": "Forwards Prism messages into the running Antigravity desktop process via official agentapi."
+}
