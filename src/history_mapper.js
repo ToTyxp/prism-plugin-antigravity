@@ -116,6 +116,7 @@ function textContent(value) {
 }
 
 const defaultSidecarSenders = /^prism[-_]antigravity[-_]bridge(?:\/|$)/i;
+const prismContentPrefix = /^\[Prism\](?:[ \t]+|\r?\n)/;
 const systemMessageStart = /^<SYSTEM_MESSAGE>\r?\n/m;
 const sidecarEnvelope = /^\[Message\]([^\r\n]*?)[ \t]+content=([\s\S]*?)\r?\n<\/SYSTEM_MESSAGE>\s*$/;
 
@@ -129,6 +130,12 @@ function extractSidecarUserMessage(step, { allowedSenders = defaultSidecarSender
   const [, header, body] = match;
   const sender = /[ \t]sender=(\S+)/.exec(header)?.[1];
   if (!sender) return "";
+  const trimmedBody = body.trim();
+  const hasPrismTag = prismContentPrefix.test(trimmedBody);
+  const strippedBody = hasPrismTag ? trimmedBody.replace(prismContentPrefix, "").trim() : trimmedBody;
+  if (sender === "system" && hasPrismTag && allowedSenders === defaultSidecarSenders) {
+    return strippedBody;
+  }
   let allowed;
   if (allowedSenders instanceof RegExp) {
     allowed = new RegExp(allowedSenders).test(sender);
@@ -139,7 +146,7 @@ function extractSidecarUserMessage(step, { allowedSenders = defaultSidecarSender
   } else if (typeof allowedSenders === "function") {
     allowed = allowedSenders(sender);
   }
-  return allowed ? body.trim() : "";
+  return allowed ? strippedBody : "";
 }
 
 function userText(step, allowedSenders) {

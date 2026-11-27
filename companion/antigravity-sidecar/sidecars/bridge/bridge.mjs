@@ -86,7 +86,9 @@ export function createBridgeHandler({
       if (method === "send_message") {
         const args = ["send-message"];
         if (params.title) args.push("--title=" + textParam(params.title, "title"));
-        args.push(textParam(params.conversation_id, "conversation_id"), textParam(params.text, "text"));
+        const rawText = textParam(params.text, "text");
+        const taggedText = /^\[Prism\](?:[ \t]+|\r?\n)/.test(rawText) ? rawText : `[Prism] ${rawText}`;
+        args.push(textParam(params.conversation_id, "conversation_id"), taggedText);
         const parsed = await run(args);
         return { ok: true, response: parsed.response?.sendMessage ?? null, sender_id: senderId };
       }

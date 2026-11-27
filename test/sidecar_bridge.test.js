@@ -52,11 +52,11 @@ function bridgeFixture(t) {
       return { stdout: JSON.stringify({ response: { conversationMetadata: { metadata: { title: "Desktop" } } } }) };
     }
     if (method === "new-conversation") return JSON.stringify(newResponse);
-    if (args.at(-1) === "wrong project") {
+    if (args.at(-1) === "[Prism] wrong project") {
       throw Object.assign(new Error("agentapi failed"), { stderr: "PermissionDenied: project_id mismatch" });
     }
-    if (args.at(-1) === "failed") throw new Error("agentapi failed");
-    if (args.at(-1) === "hung") return new Promise(() => {});
+    if (args.at(-1) === "[Prism] failed") throw new Error("agentapi failed");
+    if (args.at(-1) === "[Prism] hung") return new Promise(() => {});
     return JSON.stringify({ response: { sendMessage: { accepted: true } } });
   };
   return {
@@ -96,9 +96,9 @@ async function assertProtocol(fixture, connect = createConnection) {
   });
   assert.deepEqual(calls, [
     ["get-conversation-metadata", "desktop"],
-    ["send-message", "--title=Prism", "desktop", text],
-    ["send-message", "--title=Prism", "desktop", "wrong project"],
-    ["send-message", "--title=Prism", "desktop", "failed"],
+    ["send-message", "--title=Prism", "desktop", `[Prism] ${text}`],
+    ["send-message", "--title=Prism", "desktop", "[Prism] wrong project"],
+    ["send-message", "--title=Prism", "desktop", "[Prism] failed"],
     ["new-conversation", "--model=test-model", "--title=New chat", text],
   ]);
 

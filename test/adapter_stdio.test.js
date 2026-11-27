@@ -439,8 +439,8 @@ test("stdio send routes through the Sidecar Unix socket and falls back on projec
     sidecar = await createBridgeServer({
       socketPath, tokenPath,
       async execAgentApi(args) {
-        if (args.at(-1) === "wrong project") throw new Error("PermissionDenied: project_id mismatch");
-        assert.deepEqual(args, ["send-message", "--title=Prism", "desktop", "from sidecar"]);
+        if (args.at(-1) === "[Prism] wrong project") throw new Error("PermissionDenied: project_id mismatch");
+        assert.deepEqual(args, ["send-message", "--title=Prism", "desktop", "[Prism] from sidecar"]);
         f.append(userStep(4, "from sidecar"), planner(5, "Done"));
         return JSON.stringify({ response: { sendMessage: { accepted: true } } });
       },

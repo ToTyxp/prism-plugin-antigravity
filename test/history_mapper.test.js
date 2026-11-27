@@ -1034,3 +1034,30 @@ test("an intermediate tool ERROR recovered by a final DONE planner response mark
   assert.equal(assistant.Content, "Recovered and answered.");
   assert.equal(deriveLatestTurnState(turns).status, "completed");
 });
+
+test("sender=system agentapi sidecar messages with [Prism] prefix promote to clean user turns while system notices stay ignored", () => {
+  const turns = buildTurnsFromSteps([
+    {
+      step_index: 1,
+      type: "SYSTEM_MESSAGE",
+      source: "SYSTEM",
+      status: "DONE",
+      created_at: "2026-11-27T10:53:10Z",
+      content: "The following is a <SYSTEM_MESSAGE>\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-27T10:53:10Z sender=system priority=MESSAGE_PRIORITY_LOW content=[Notice] Background task stopped.\n</SYSTEM_MESSAGE>",
+    },
+    {
+      step_index: 2,
+      type: "SYSTEM_MESSAGE",
+      source: "SYSTEM",
+      status: "DONE",
+      created_at: "2026-11-27T10:53:19Z",
+      content: "The following is a <SYSTEM_MESSAGE>\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-27T10:53:19Z sender=system priority=MESSAGE_PRIORITY_HIGH content=[Prism] 眼镜热刷测试\n</SYSTEM_MESSAGE>",
+    },
+    planner(3, "OK4", "DONE", "2026-11-27T10:53:20Z"),
+  ], { sessionId: "s" });
+  assert.equal(turns.length, 1);
+  assert.equal(turns[0].turn_id, "turn-2");
+  assert.equal(turns[0].messages[0].Role, "user");
+  assert.equal(turns[0].messages[0].Content, "眼镜热刷测试");
+  assert.equal(turns[0].messages.at(-1).Content, "OK4");
+});
