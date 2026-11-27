@@ -64,18 +64,22 @@ function readJsonLines(filePath) {
   }
 }
 
+function fullRecordMatches(step, record) {
+  return record && (step.type == null || record.type == null || step.type === record.type)
+    && (!step.created_at || !record.created_at || step.created_at === record.created_at);
+}
+
 function parseTranscriptFile(transcriptPath, { fullPath } = {}) {
   const transcript = readJsonLines(transcriptPath);
   if (!transcript) return { exists: false, steps: [], byteOffset: 0, lineCount: 0, inode: null };
 
   const { records, byteOffset, inode } = transcript;
   let full;
-  const byIndex = new Map();
+  let fullByIndex;
   if (fullPath && records.some((step) => Array.isArray(step?.truncated_fields))) {
     full = readJsonLines(fullPath);
-    for (const record of full?.records ?? []) {
-      if (record?.step_index != null) byIndex.set(String(record.step_index), record);
-    }
+    fullByIndex = Map.groupBy((full?.records ?? []).filter((record) => record?.step_index != null),
+      (record) => String(record.step_index));
   }
 
   const steps = [];
@@ -85,10 +89,13 @@ function parseTranscriptFile(transcriptPath, { fullPath } = {}) {
     if (full && Array.isArray(step.truncated_fields)) {
       const sameLine = full.records[line];
       const index = String(step.step_index);
-      if (sameLine && (step.step_index == null || String(sameLine.step_index) === index)) {
+      const sameRow = fullRecordMatches(step, sameLine);
+      if (sameRow && (step.step_index == null || String(sameLine.step_index) === index)) {
         replacement = sameLine;
       } else {
-        replacement = byIndex.get(index) ?? (sameLine?.step_index == null ? sameLine : null);
+        const candidates = fullByIndex.get(index)?.filter((record) => fullRecordMatches(step, record));
+        if (candidates?.length === 1) replacement = candidates[0];
+        else if (sameRow && sameLine.step_index == null) replacement = sameLine;
       }
     }
     if (replacement) {
@@ -109,11 +116,15 @@ function textContent(value) {
 }
 
 const defaultSidecarSenders = /^prism[-_]antigravity[-_]bridge(?:\/|$)/i;
-const sidecarEnvelope = /(?:^|\r?\n)<SYSTEM_MESSAGE>\r?\n\[Message\]([^\r\n]*?)[ \t]+content=([\s\S]*?)\r?\n<\/SYSTEM_MESSAGE>\s*$/;
+const systemMessageStart = /^<SYSTEM_MESSAGE>\r?\n/m;
+const sidecarEnvelope = /^\[Message\]([^\r\n]*?)[ \t]+content=([\s\S]*?)\r?\n<\/SYSTEM_MESSAGE>\s*$/;
 
 function extractSidecarUserMessage(step, { allowedSenders = defaultSidecarSenders } = {}) {
   if (step?.type !== "SYSTEM_MESSAGE") return "";
-  const match = sidecarEnvelope.exec(textContent(step.content));
+  const content = textContent(step.content);
+  const opening = systemMessageStart.exec(content);
+  if (!opening) return "";
+  const match = sidecarEnvelope.exec(content.slice(opening.index + opening[0].length));
   if (!match) return "";
   const [, header, body] = match;
   const sender = /[ \t]sender=(\S+)/.exec(header)?.[1];
@@ -307,12 +318,14 @@ function projectTurn({ native, anchor, prompt, replies }, isLatestTurn, { sessio
   const identity = resolveIdentity?.(native, prompt, { anchor, isLatestTurn, hasTerminalReply, matchRun }) ?? native;
   const { turn_id, order_key, bindSteps } = identity;
   const run = isLatestTurn ? matchRun(identity.activeRun ?? activeRun, turn_id) : null;
-  const startedAt = stepTime(anchor) || isoTime(run?.startedAt) || stepTime(replies[0] ?? anchor)
+  const startedAt = identity.startedAt || stepTime(anchor) || isoTime(run?.startedAt) || stepTime(replies[0] ?? anchor)
     || stepTime(last, true) || unknownTime;
-  const updatedAt = [startedAt, stepTime(last, true), stepTime(last), isoTime(run?.updatedAt), isoTime(run?.completedAt)].sort().at(-1);
+  const updatedAt = [startedAt, identity.updatedAt ?? "", stepTime(last, true), stepTime(last),
+    isoTime(run?.updatedAt), isoTime(run?.completedAt)].sort().at(-1);
+  const anchorUpdatedAt = stepTime(anchor, true);
   const messages = [{
     ID: turn_id + ":user", Role: "user", Type: "text", Content: prompt,
-    Status: "completed", CreatedAt: startedAt, UpdatedAt: stepTime(anchor, true) || startedAt,
+    Status: "completed", CreatedAt: startedAt, UpdatedAt: anchorUpdatedAt > startedAt ? anchorUpdatedAt : startedAt,
   }];
   const turn = { session_id: sessionId, turn_id, order_key, messages };
   const runStatus = String(run?.status ?? "").toUpperCase();
@@ -360,13 +373,7 @@ function groupTurns(steps, allowedSidecarSenders) {
     if (prompt === null) {
       if (current && step.type !== "SYSTEM_MESSAGE") {
         const slot = step.step_index == null ? Symbol() : String(step.step_index);
-        let owner = current;
-        // Writers can append a correction below the newest anchor. A wrapped
-        // or overlapping turn always owns its own reply slots.
-        if (!orderCollision && step.step_index < Number(current.index) && !current.replies.has(slot)) {
-          owner = groups.findLast((group) => group.replies.has(slot)) ?? current;
-        }
-        owner.replies.set(slot, step);
+        current.replies.set(slot, step);
       }
       continue;
     }

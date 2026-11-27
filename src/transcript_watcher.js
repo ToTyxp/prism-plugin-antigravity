@@ -14,6 +14,71 @@ function fileStamp(file) {
   }
 }
 
+function directoryIdentity(dir) {
+  try {
+    const stat = fs.statSync(dir, { bigint: true, throwIfNoEntry: false });
+    return stat?.isDirectory() ? `${stat.dev}:${stat.ino}` : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function directoryStamp(dir, names) {
+  try {
+    const entries = names ? [...names] : fs.readdirSync(dir).sort();
+    return JSON.stringify([directoryIdentity(dir), entries.map((name) => [name, fileStamp(path.join(dir, name))])]);
+  } catch (error) {
+    return error.code;
+  }
+}
+
+function watchPaths(directories, interval, notify) {
+  const watches = [...directories].map(([dir, names]) => ({ dir, names, stamp: directoryStamp(dir, names) }));
+  let stopped = false;
+  function attach(watch) {
+    const { dir, names } = watch;
+    const identity = directoryIdentity(dir);
+    if (watch.handle && watch.identity !== identity) {
+      const old = watch.handle;
+      watch.handle = undefined;
+      old.close();
+    }
+    if (identity && !watch.handle) {
+      try {
+        const handle = fs.watch(dir, (event, name) => {
+          if (!stopped && watch.handle === handle && (!names || !name || names.has(String(name)))) notify(dir);
+        });
+        watch.handle = handle;
+        watch.identity = identity;
+        handle.on("error", () => handle.close());
+        handle.on("close", () => {
+          if (watch.handle === handle) watch.handle = undefined;
+        });
+      } catch {
+        // Polling also covers filesystems that cannot supply watch handles.
+      }
+    }
+  }
+
+  for (const watch of watches) attach(watch);
+  const timer = setInterval(() => {
+    for (const watch of watches) {
+      attach(watch);
+      const stamp = directoryStamp(watch.dir, watch.names);
+      if (stamp !== watch.stamp) {
+        watch.stamp = stamp;
+        notify(watch.dir);
+        if (stopped) break;
+      }
+    }
+  }, interval);
+  return () => {
+    stopped = true;
+    clearInterval(timer);
+    for (const watch of watches) watch.handle?.close();
+  };
+}
+
 function watchFiles(files, interval, notify) {
   const directories = new Map();
   for (const file of files) {
@@ -21,41 +86,7 @@ function watchFiles(files, interval, notify) {
     if (!directories.has(dir)) directories.set(dir, new Set());
     directories.get(dir).add(path.basename(file));
   }
-  const handles = new Map();
-  function watchDirectories() {
-    for (const [dir, names] of directories) {
-      if (handles.has(dir)) continue;
-      try {
-        const handle = fs.watch(dir, (event, name) => {
-          if (!name || names.has(String(name))) notify();
-        });
-        handles.set(dir, handle);
-        handle.on("error", () => handle.close());
-        handle.on("close", () => {
-          if (handles.get(dir) === handle) handles.delete(dir);
-        });
-      } catch {
-        // The parent may not exist yet, or the filesystem may support only polling.
-      }
-    }
-  }
-
-  watchDirectories();
-  const stamp = () => files.map(fileStamp).join("|");
-  let previous = stamp();
-  const timer = setInterval(() => {
-    const current = stamp();
-    if (current !== previous) {
-      previous = current;
-      watchDirectories();
-      notify();
-    }
-  }, interval);
-  return () => {
-    clearInterval(timer);
-    for (const handle of handles.values()) handle.close();
-    handles.clear();
-  };
+  return watchPaths(directories, interval, notify);
 }
 
 function orderedFields(_key, value) {
@@ -96,10 +127,13 @@ function replayIdentity(turn) {
   }
   const bound = new Map();
   function bindSteps(steps) {
+    const present = new Set(steps.map((step) => step.ID));
     for (const step of steps) {
       const nativeId = step.ID;
       if (!bound.has(nativeId)) {
-        const publishedId = available.get(key(step))?.pop();
+        const candidates = available.get(key(step));
+        const index = candidates?.findLastIndex((id) => id === nativeId || !present.has(id)) ?? -1;
+        const publishedId = index === -1 ? undefined : candidates.splice(index, 1)[0];
         bound.set(nativeId, publishedId ?? (reserved.has(nativeId) ? nativeId + ":transcript" : nativeId));
       }
       step.ID = bound.get(nativeId);
@@ -148,9 +182,127 @@ function replayIdentities(replay) {
   };
 }
 
+function liveProjector(sessionId, allowedSidecarSenders) {
+  const previews = new Map();
+  const awaitingDisk = new Set();
+  const handedOff = new Map();
+  const previewIds = new Set();
+  const publishedOrder = new Map();
+  let previewSequence = 0;
+  let resolveReplay;
+
+  function remember(turns) {
+    for (const turn of turns) {
+      publishedOrder.set(turn.turn_id, turn.order_key);
+    }
+  }
+
+  function useReplay(turns) {
+    if (turns.length) resolveReplay = replayIdentities(turns);
+    remember(turns);
+  }
+
+  function canBind(run, anchor) {
+    return run && (run.promptText || run.turn_id || run.turnId || (run.startedAt &&
+      (anchor.created_at || anchor.timestamp || anchor.started_at)));
+  }
+
+  function project(snapshot, run, synthesize) {
+    const runSession = run?.sessionId ?? run?.session_id;
+    if (runSession != null && runSession !== sessionId) run = null;
+    if (run && run.status == null) run = { ...run, status: "running" };
+    const runId = run?.turn_id ?? run?.turnId ?? run?.runId;
+    const key = run && (runId ?? createHash("sha256").update(JSON.stringify([run.startedAt, normalizedPrompt(run.promptText)]))
+      .digest("hex").slice(0, 16));
+    let live = previews.get(key);
+    if (live && !live.finished) {
+      const previous = live.run;
+      run = { ...previous, ...run, promptText: run.promptText || previous.promptText,
+        preview: run.preview || run.currentVisibleText || previous.preview,
+        steps: run.steps?.length ? run.steps : previous.steps };
+      live.run = run;
+    }
+
+    let matched = false;
+    let precedingPreviewOrder;
+    function resolveIdentity(native, prompt, { anchor, isLatestTurn, hasTerminalReply, matchRun }) {
+      const signature = JSON.stringify([native.turn_id, anchor.created_at ?? anchor.timestamp ?? anchor.started_at, normalizedPrompt(prompt)]);
+      let record = handedOff.get(signature);
+      if (!record) {
+        for (const preview of awaitingDisk) {
+          if (!canBind(preview.run, anchor) || !matchRun(preview.run, preview.identity.turn_id)) continue;
+          record = preview;
+          preview.bound = true;
+          awaitingDisk.delete(preview);
+          handedOff.set(signature, preview);
+          break;
+        }
+      }
+      if (record) {
+        precedingPreviewOrder = record.identity.order_key;
+        const current = record === live;
+        if (current) matched = true;
+        const activeRun = current ? run : (!record.finished && !hasTerminalReply ? record.run : undefined);
+        if (!current && (!isLatestTurn || hasTerminalReply) && !record.finished) {
+          record.finished = true;
+          const { runId, turn_id, turnId, sessionId, startedAt, promptText } = record.run;
+          record.run = { runId, turn_id, turnId, sessionId, startedAt, promptText };
+        }
+        return { ...record.identity, activeRun };
+      }
+
+      let identity = resolveReplay?.(native, prompt) ?? native;
+      let { turn_id, order_key } = identity;
+      while (previewIds.has(turn_id)) turn_id = `transcript-${turn_id}`;
+      if (precedingPreviewOrder) order_key = `${precedingPreviewOrder}:d${order_key}`;
+      order_key = publishedOrder.get(turn_id) ?? order_key;
+      if (turn_id !== identity.turn_id || order_key !== identity.order_key) identity = { ...identity, turn_id, order_key };
+      const legacyOverlay = run?.currentVisibleText && !run.runId && !run.startedAt;
+      if (isLatestTurn && !live?.bound && (canBind(run, anchor) || legacyOverlay) && matchRun(run, identity.turn_id)) {
+        matched = true;
+        return { ...identity, activeRun: run };
+      }
+      return identity;
+    }
+
+    const turns = buildTurnsFromSteps(snapshot.steps, { sessionId, allowedSidecarSenders, resolveIdentity });
+    remember(turns);
+    if (!synthesize || matched || live?.bound || !run || !(run.promptText || run.preview || run.currentVisibleText || run.steps?.length)) return turns;
+
+    if (!live) {
+      let turn_id = String(runId ?? `acp-${key}`);
+      while (publishedOrder.has(turn_id)) turn_id = `acp-${turn_id}`;
+      // History can arrive after the preview. Keep ordinary transcript order
+      // keys before it and index later disk turns under the preview's key.
+      const order_key = `~${String(++previewSequence).padStart(10, "0")}`;
+      live = { run, identity: { turn_id, order_key } };
+      previews.set(key, live);
+      awaitingDisk.add(live);
+      previewIds.add(turn_id);
+    }
+    const [turn] = buildTurnsFromSteps([
+      { type: "USER_INPUT", content: run.promptText, created_at: run.startedAt },
+    ], {
+      sessionId, activeRun: { ...run, turn_id: live.identity.turn_id },
+      resolveIdentity: () => live.identity,
+    });
+    live.identity = {
+      ...replayIdentity(turn),
+      startedAt: Number.isFinite(Date.parse(run.startedAt)) ? turn.messages[0].CreatedAt : undefined,
+      updatedAt: turn.messages.at(-1).UpdatedAt,
+    };
+    remember([turn]);
+    turns.push(turn);
+    return turns;
+  }
+
+  return { useReplay, project };
+}
+
 function createTranscriptWatcher({ getTranscriptPath, getTranscriptFullPath, pollIntervalMs = 200 }) {
   const sessions = new Map();
   const streams = new Set();
+  const directoryWatches = new Set();
   let closed = false;
 
   function notifyLiveUpdate(sessionId) {
@@ -181,14 +333,26 @@ function createTranscriptWatcher({ getTranscriptPath, getTranscriptFullPath, pol
     };
   }
 
-  function createHistoryStream({ sessionId, streamId, limit = 5, live = false, signal, getActiveRun, fallbackReplay }) {
+  function watchDirectories(dirs, listener, { pollIntervalMs = 1000 } = {}) {
+    if (closed || !dirs.length) return () => {};
+    const stop = watchPaths(new Map(dirs.map((dir) => [dir, null])), pollIntervalMs, listener);
+    const unwatch = () => {
+      if (directoryWatches.delete(unwatch)) stop();
+    };
+    directoryWatches.add(unwatch);
+    return unwatch;
+  }
+
+  function createHistoryStream({
+    sessionId, streamId, limit = 5, live = false, signal, getActiveRun, fallbackReplay, allowedSidecarSenders,
+  }) {
     const count = Number(limit);
     const pageSize = Number.isNaN(count) ? 5 : Math.min(20, Math.max(1, Math.trunc(count)));
     let stopped = false;
     let unsubscribe;
     let wake;
     let interruptRead;
-    let resolveIdentity;
+    const liveProjection = live ? liveProjector(sessionId, allowedSidecarSenders) : null;
 
     function stop() {
       if (stopped) return;
@@ -213,15 +377,17 @@ function createTranscriptWatcher({ getTranscriptPath, getTranscriptFullPath, pol
       }
     }
 
-    async function project(snapshot) {
-      if (snapshot.byteOffset === 0) return [];
+    async function project(snapshot, synthesize = false) {
+      if (snapshot.byteOffset === 0 && !synthesize) return [];
       const activeRun = await readWhileOpen(getActiveRun?.(sessionId));
-      return stopped ? [] : buildTurnsFromSteps(snapshot.steps, { sessionId, activeRun, resolveIdentity });
+      if (stopped) return [];
+      if (liveProjection) return liveProjection.project(snapshot, activeRun, synthesize);
+      return buildTurnsFromSteps(snapshot.steps, { sessionId, activeRun, allowedSidecarSenders });
     }
 
     function turnHash({ revision, ...content }) {
       // Pre-projected replay turns can have a different property order from disk projections.
-      const json = JSON.stringify(content, resolveIdentity ? orderedFields : undefined);
+      const json = JSON.stringify(content, orderedFields);
       return createHash("sha256").update(json).digest("hex");
     }
 
@@ -236,10 +402,16 @@ function createTranscriptWatcher({ getTranscriptPath, getTranscriptFullPath, pol
       // The snapshot's byteOffset is H. Its steps cover exactly the complete lines up to H.
       let turns;
       if (!highWatermark.exists && fallbackReplay) {
-        const replay = await readWhileOpen(fallbackReplay()) ?? [];
+        let replay;
+        try {
+          replay = await readWhileOpen(fallbackReplay());
+        } catch (error) {
+          if (!live) throw error;
+        }
         if (stopped) return;
+        replay ??= [];
         turns = replay[0]?.turn_id ? replay : mapAcpReplayToTurns(replay, { sessionId });
-        if (live && turns.length) resolveIdentity = replayIdentities(turns);
+        liveProjection?.useReplay(turns);
       } else {
         turns = await project(highWatermark);
       }
@@ -281,7 +453,6 @@ function createTranscriptWatcher({ getTranscriptPath, getTranscriptFullPath, pol
           return;
         }
         yield { stream_id: streamId, type: "page_end" };
-        capture = undefined;
 
         while (!stopped) {
           // Drain observed inodes in order before rescanning the current path.
@@ -294,8 +465,7 @@ function createTranscriptWatcher({ getTranscriptPath, getTranscriptFullPath, pol
             snapshot = read();
           }
           if (snapshot.error) throw snapshot.error;
-          if (!snapshot.exists) continue;
-          for (const turn of await project(snapshot)) {
+          for (const turn of await project(snapshot, true)) {
             if (stopped) return;
             const hash = turnHash(turn);
             const prior = seen.get(turn.turn_id);
@@ -324,6 +494,7 @@ function createTranscriptWatcher({ getTranscriptPath, getTranscriptFullPath, pol
   function close() {
     closed = true;
     for (const stop of streams) stop();
+    for (const unwatch of directoryWatches) unwatch();
     for (const session of sessions.values()) {
       session.listeners.clear();
       session.stopFiles();
@@ -331,7 +502,7 @@ function createTranscriptWatcher({ getTranscriptPath, getTranscriptFullPath, pol
     sessions.clear();
   }
 
-  return { watchSession, notifyLiveUpdate, createHistoryStream, close };
+  return { watchSession, watchDirectories, notifyLiveUpdate, createHistoryStream, close };
 }
 
 module.exports = { createTranscriptWatcher };
