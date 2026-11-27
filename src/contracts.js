@@ -11,12 +11,13 @@ const PLUGIN_VERSION = "0.1.0";
 const PROTOCOL_VERSION = "4";
 const INTEGRATION_MODE = "protocol-native";
 const VISIBILITY_SURFACE = "antigravity-acp";
+const SIDECAR_PLUGIN_ID = "prism-antigravity-bridge";
+const SIDECAR_SENDER_ID = "prism-antigravity-bridge/bridge";
 const DEFAULT_APP_DATA_DIR = "antigravity";
 const DEFAULT_GEMINI_DIR_NAME = ".gemini";
 
 /**
  * Canonical capabilities matching pluginbridge-plugin.yaml 1:1.
- * Note: can_plugin_wide_watch is strictly false for protocol-native per-session subscribe.
  */
 function buildCapability({ available, unavailableReason = "" }) {
   return {
@@ -33,7 +34,7 @@ function buildCapability({ available, unavailableReason = "" }) {
     CanApproval: true,
     CanForwardSync: true,
     CanReverseSync: true,
-    CanPluginWideWatch: false,
+    CanPluginWideWatch: true,
     CanWaitRun: true,
     CanReadStatus: true,
     CanControlSession: false,
@@ -76,6 +77,8 @@ module.exports = {
   PROTOCOL_VERSION,
   INTEGRATION_MODE,
   VISIBILITY_SURFACE,
+  SIDECAR_PLUGIN_ID,
+  SIDECAR_SENDER_ID,
   DEFAULT_APP_DATA_DIR,
   DEFAULT_GEMINI_DIR_NAME,
   buildCapability,

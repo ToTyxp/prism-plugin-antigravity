@@ -7,6 +7,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { createInterface } = require("node:readline");
 const test = require("node:test");
+const { setTimeout: delay } = require("node:timers/promises");
 const { createAntigravityAdapter } = require("../src/adapter");
 const { resolveConfig } = require("../src/config");
 const { createDedupeStore } = require("../src/dedupe_store");
@@ -100,7 +101,7 @@ test("v4 probe, discovery, attach, draft controls and persistent first-message i
   });
   assert.equal(capability.can_open_draft, true);
   assert.equal(capability.can_control_session, false);
-  assert.equal(capability.can_plugin_wide_watch, false);
+  assert.equal(capability.can_plugin_wide_watch, true);
   const discovery = await one.rpc("discover");
   assert.ok(discovery.process_id > 0);
   const endpoint = "stdio://" + f.bin + "?app_data_dir=antigravity";
@@ -112,7 +113,7 @@ test("v4 probe, discovery, attach, draft controls and persistent first-message i
   assert.deepEqual(hint, {
     plugin_id: "antigravity", native_session_id: "desktop", native_thread_id: "desktop",
     surface: discovery.surface, endpoint, cwd: f.dir, title: "private desktop title", prism_conversation_id: "",
-    active: false, visible: true, last_activity_at: "2026-02-01T10:00:00Z", metadata: { app_data_dir: "antigravity" },
+    active: true, visible: true, last_activity_at: "2026-02-01T10:00:00Z", metadata: { app_data_dir: "antigravity" },
   });
   assert.equal(other.title, "other");
   assert.ok(Date.parse(other.last_activity_at));
@@ -243,6 +244,14 @@ test("a held prompt returns a receipt and publishes live, replayed and cleared a
   assert.equal(status.approval_blocked, true);
   assert.equal(status.primary_action, "approval");
   assert.equal(status.preview, "preview ");
+  assert.deepEqual(status.phase, {
+    id: "waiting_approval", label: "waiting approval", detail: "preview ", source: "antigravity-acp",
+    updated_at: status.phase.updated_at, status: "waiting_approval",
+  });
+  assert.ok(Date.parse(status.phase.updated_at));
+  assert.deepEqual(status.steps, [{
+    kind: "tool", label: "Inspect file", text: "Inspecting the file", call_id: "tool", time: "2026-02-01T10:00:01.000Z",
+  }]);
 
   const from = bridge.events.length;
   const terminal = rpc("waitForRun", { session, run_id });
@@ -348,6 +357,93 @@ test("cancelling a history stream queued behind approval skips its ACP replay", 
   await open("next");
   await history("next", (e) => e.type === "end");
   assert.deepEqual(f.audit().filter((row) => row.method === "session/load").map((row) => row.sid), [session.native_session_id]);
+  await bridge.close();
+});
+
+test("plugin-wide stdio watch publishes only main sessions with native targets", { timeout: timeoutMs }, async (t) => {
+  const f = fixture(t);
+  const bridge = startBridge(f);
+  const { rpc, pluginEvent } = bridge;
+  const subscription = "main-sessions";
+  const directoryEvent = "desktop.session.directory.reconciled";
+  assert.deepEqual(await rpc("subscribePlugin", { subscription_id: subscription }), {
+    subscribed: true, subscription_id: subscription,
+  });
+  const first = await pluginEvent(subscription, "desktop.state.changed");
+  const native = {
+    plugin_id: "antigravity", native_session_id: "desktop", native_thread_id: "desktop",
+    surface: "antigravity-acp", endpoint: "stdio://" + f.bin + "?app_data_dir=antigravity", cwd: f.dir,
+  };
+  assert.deepEqual(first.payload.native_session, native);
+  assert.equal(first.status, "running");
+  assert.equal(Object.hasOwn(first.payload.detail_snapshot, "conversation_id"), false);
+  assert.equal(first.payload.detail_snapshot.primary_action, "send");
+  assert.equal(first.payload.detail_snapshot.run.interruptible, false);
+  assert.equal((await rpc("readDetail", { session: desktop })).run.status, "running");
+
+  f.addDesktopSession({ sessionId: "sidechat", title: "Side chat", trajectory_type: 22 });
+  f.append(planner(3, "writing", "RUNNING"));
+  await delay(300);
+  assert.deepEqual(bridge.events.filter((frame) => frame.payload.subscription_id === subscription).map((frame) => frame.payload.event.type),
+    ["desktop.state.changed"]);
+
+  f.addDesktopSession({ sessionId: "new-main", title: "New conversation", trajectory_type: 4 });
+  const changed = await pluginEvent(subscription, directoryEvent);
+  assert.equal(changed.status, "idle");
+  assert.deepEqual(changed.payload, { source: "antigravity-acp" });
+  assert.deepEqual((await rpc("listSessions")).map((session) => session.native_session_id).sort(), ["desktop", "new-main", "other"]);
+
+  const from = bridge.events.length;
+  f.append(planner(3, "Finished"));
+  const done = await pluginEvent(subscription, "desktop.state.changed", (event) => event.status === "completed", from);
+  assert.deepEqual(done.payload.native_session, native);
+  assert.equal((await rpc("listSessions")).find((session) => session.native_session_id === "desktop").active, false);
+
+  const receipt = await rpc("send", { session: desktop, message: message("wide-approval", "approval on plugin watch") });
+  const required = await pluginEvent(subscription, "approval.required");
+  assert.deepEqual(required.payload.native_session, native);
+  assert.equal(required.payload.approval.run_id, receipt.native_message_id);
+  await rpc("resolveApproval", { session: desktop, approval_request_id: required.payload.approval.approval_request_id, action_id: "allow" });
+  await rpc("unsubscribe", { subscription_id: subscription });
+  await bridge.close();
+});
+
+test("stdio send routes through the configured Sidecar and falls back for mismatched or offline Desktop", { timeout: timeoutMs }, async (t) => {
+  const f = fixture(t);
+  const absoluteSocket = path.join(f.dir, "s");
+  const relativeSocket = path.relative(root, absoluteSocket);
+  const socketPath = relativeSocket.length < absoluteSocket.length ? relativeSocket : absoluteSocket;
+  const tokenPath = path.join(f.dir, "token");
+  f.env.PRISM_ANTIGRAVITY_SIDECAR_SOCKET = socketPath;
+  f.env.PRISM_ANTIGRAVITY_SIDECAR_TOKEN_FILE = tokenPath;
+  const { createBridgeServer } = await import("../companion/antigravity-sidecar/sidecars/bridge/bridge.mjs");
+  const sidecar = await createBridgeServer({
+    socketPath, tokenPath,
+    async execAgentApi(args) {
+      if (args.at(-1) === "wrong project") throw new Error("PermissionDenied: project_id mismatch");
+      assert.deepEqual(args, ["send-message", "--title=Prism", "desktop", "from sidecar"]);
+      f.append(userStep(4, "from sidecar"), planner(5, "Done"));
+      return JSON.stringify({ response: { sendMessage: { accepted: true } } });
+    },
+  });
+  f.cleanup.push(sidecar.close);
+  const bridge = startBridge(f);
+  const { rpc } = bridge;
+  await assert.rejects(rpc("startSessionWithMessage", {
+    message: { ...message("attachments", "file"), attachments: [{ name: "file.png" }] },
+  }), /attachments_unsupported/);
+  const delivered = await rpc("send", { session: desktop, message: message("sidecar", "from sidecar") });
+  assert.equal(delivered.accepted && delivered.visible, true);
+  assert.equal(delivered.detail, "submitted via Antigravity Sidecar (agentapi)");
+  assert.equal((await rpc("waitForRun", { session: desktop, run_id: delivered.native_message_id })).status, "completed");
+  assert.match((await rpc("verifyVisibility", { session: desktop, marker: "from sidecar" })).evidence, /step_index=4/);
+  assert.deepEqual(f.audit(), []);
+  const mismatch = await rpc("send", { session: desktop, message: message("mismatch", "wrong project") });
+  assert.equal(mismatch.detail, "submitted to Antigravity ACP");
+  await sidecar.close();
+  const offline = await rpc("send", { session: desktop, message: message("offline", "Desktop is offline") });
+  assert.equal(offline.detail, "submitted to Antigravity ACP");
+  assert.equal(f.audit().filter((entry) => entry.method === "session/prompt").length, 2);
   await bridge.close();
 });
 

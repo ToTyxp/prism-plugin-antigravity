@@ -2,14 +2,17 @@
 
 const { randomUUID } = require("node:crypto");
 const { EventEmitter, on } = require("node:events");
-const { existsSync } = require("node:fs");
+const { existsSync, watch } = require("node:fs");
 const { setTimeout: delay } = require("node:timers/promises");
 const { createAcpClient } = require("./acp_client");
 const { resolveConfig } = require("./config");
 const { PLUGIN_ID, VISIBILITY_SURFACE, buildCapability, nowISO } = require("./contracts");
 const { createDedupeStore } = require("./dedupe_store");
-const { checkTranscriptVisibility, mapAcpReplayToTurns } = require("./history_mapper");
-const { createTranscriptWatcher } = require("./transcript_watcher");
+const historyMapper = require("./history_mapper");
+const { createSidecarBridge } = require("./sidecar_bridge");
+const transcriptWatchers = require("./transcript_watcher");
+const { checkTranscriptVisibility, mapAcpReplayToTurns, buildTurnsFromSteps, parseTranscriptFile } = historyMapper;
+const { createTranscriptWatcher } = transcriptWatchers;
 
 const DRAFT_TTL_MS = 120_000;
 const RECENT_RUNS_PER_SESSION = 32;
@@ -34,6 +37,117 @@ function pluginEvent(Type, Status, Summary, Payload, ID = randomUUID()) {
   return { ID, Type, Status, Summary, Payload, CreatedAt: nowISO() };
 }
 
+function timestamp(value) {
+  return (typeof value === "number" ? value : Date.parse(value)) || 0;
+}
+
+function isRunning(status) {
+  return status === "running" || status === "waiting_approval";
+}
+
+function contentText(content) {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) return content.map(contentText).join("");
+  return content ? contentText(content.text ?? content.content) : "";
+}
+
+function runtimeStep(step, startedAt) {
+  if (step.sessionUpdate === "agent_thought_chunk") {
+    return { kind: "thinking", label: "Thinking", text: contentText(step.content), call_id: "", time: step.timestamp || startedAt };
+  }
+  if (step.sessionUpdate) {
+    return {
+      kind: "tool", label: step.title || "Tool", text: contentText(step.content) || contentText(step.rawOutput),
+      call_id: step.toolCallId || "", time: step.timestamp || startedAt,
+    };
+  }
+  return { kind: step.Kind, label: step.Title, text: step.Detail || "", call_id: step.CallID || "", time: step.CreatedAt || startedAt };
+}
+
+function fallbackTurnState(turn) {
+  const progress = turn.messages.find((message) => message.Progress);
+  const assistant = turn.messages.findLast((message) => message.Role === "assistant" && message.Type === "text");
+  return {
+    status: progress?.Progress.Status || assistant?.Status || "running",
+    preview: assistant?.Content || progress?.Content || "",
+    startedAt: progress?.Progress.StartedAt || turn.messages[0]?.CreatedAt,
+    updatedAt: (assistant || progress || turn.messages[0])?.UpdatedAt,
+    completedAt: progress?.Progress.CompletedAt,
+    steps: progress?.Progress.Steps,
+  };
+}
+
+function watchSessionDirectories(directories, reconcile, { debounceMs, pollIntervalMs }) {
+  const handles = new Map();
+  let timer;
+
+  function schedule() {
+    clearTimeout(timer);
+    timer = setTimeout(reconcile, debounceMs);
+  }
+
+  function openWatches() {
+    for (const directory of directories) {
+      if (handles.has(directory)) continue;
+      try {
+        const handle = watch(directory, schedule);
+        handles.set(directory, handle);
+        handle.on("error", () => handle.close());
+        handle.on("close", () => {
+          if (handles.get(directory) === handle) handles.delete(directory);
+        });
+      } catch {
+        // A data directory may be created after the adapter starts.
+      }
+    }
+  }
+
+  openWatches();
+  const poll = setInterval(() => {
+    openWatches();
+    reconcile();
+  }, pollIntervalMs);
+  return () => {
+    clearInterval(poll);
+    clearTimeout(timer);
+    for (const handle of handles.values()) handle.close();
+  };
+}
+
+function eventSubscription(signal, unsubscribe) {
+  const bus = new EventEmitter();
+  const queue = on(bus, "event");
+  let stopped = false;
+
+  async function stop() {
+    if (!stopped) {
+      stopped = true;
+      signal?.removeEventListener("abort", stop);
+      unsubscribe();
+      await queue.return();
+    }
+    return { done: true };
+  }
+
+  if (!signal?.aborted) signal?.addEventListener("abort", stop, { once: true });
+  const stream = {
+    [Symbol.asyncIterator]: () => stream,
+    async next() {
+      if (stopped) return { done: true };
+      const { done, value } = await queue.next();
+      return done || stopped ? { done: true } : { done: false, value: value[0] };
+    },
+    return: stop,
+  };
+  return { stream, stop, publish: (event) => bus.emit("event", event), isStopped: () => stopped };
+}
+
+function rejectAttachments(message) {
+  if (Array.isArray(message?.Attachments) && message.Attachments.length > 0) {
+    throw new Error("attachments_unsupported: Antigravity plugin only supports text messages");
+  }
+}
+
 function createAntigravityAdapter(options = {}) {
   const config = resolveConfig(options.env, options.configOptions);
   const dedupeStore = options.dedupeStore ?? createDedupeStore({ filePath: config.dedupeFilePath });
@@ -45,6 +159,9 @@ function createAntigravityAdapter(options = {}) {
     getTranscriptPath: config.transcriptPath, getTranscriptFullPath: config.transcriptFullPath,
     pollIntervalMs: options.pollIntervalMs,
   });
+  const sidecarBridge = options.sidecarBridge === undefined ? createSidecarBridge({
+    socketPath: config.sidecarSocketPath, tokenPath: config.sidecarTokenPath, timeoutMs: config.sidecarTimeoutMs,
+  }) : options.sidecarBridge;
 
   const endpoint = `stdio://${config.agyBin}?app_data_dir=${config.appDataDir}`;
   const metadata = new Map();
@@ -54,6 +171,7 @@ function createAntigravityAdapter(options = {}) {
   const loadedSessions = new Map();
   const sessionRuns = new Map();
   const subscribers = new Map();
+  const pluginSubscribers = new Set();
   let closed = false;
 
   function ensureOpen() {
@@ -96,7 +214,7 @@ function createAntigravityAdapter(options = {}) {
       metadata.set(sessionId, { title, cwd, updatedAt });
       return {
         ...nativeSession(sessionId, cwd), Title: title || sessionId, PrismConversationID: conversations.get(sessionId) || "",
-        Active: Boolean(acpClient.getActiveRun(sessionId)), LastActivityAt: updatedAt || nowISO(),
+        Active: isRunning(selectRun(sessionId)?.status) || Boolean(liveApproval(sessionId)), LastActivityAt: updatedAt || nowISO(),
         Metadata: { app_data_dir: config.appDataDir },
       };
     });
@@ -143,15 +261,28 @@ function createAntigravityAdapter(options = {}) {
     return { DraftID: draft.draftID, Cwd: draft.cwd, Controls: {} };
   }
 
-  function trackRun(handle) {
-    const { sessionId, runId } = handle;
+  function sessionRunRecords(sessionId) {
     let runs = sessionRuns.get(sessionId);
     if (!runs) sessionRuns.set(sessionId, runs = new Map());
+    return runs;
+  }
+
+  function rememberRun(runs, run) {
+    runs.set(run.runId, run);
+    if (runs.size <= RECENT_RUNS_PER_SESSION) return;
+    const oldest = runs.keys().next().value;
+    runs.get(oldest).stop?.();
+    runs.delete(oldest);
+  }
+
+  function trackRun(handle) {
+    const { sessionId, runId } = handle;
+    const runs = sessionRunRecords(sessionId);
     let run = runs.get(runId);
     if (!run) {
-      run = { runId, sessionId, startedAt: handle.startedAt || nowISO(), preview: "", steps: [] };
-      runs.set(runId, run);
-      if (runs.size > RECENT_RUNS_PER_SESSION) runs.delete(runs.keys().next().value);
+      const startedAt = handle.startedAt || nowISO();
+      run = { runId, sessionId, transport: "acp", startedAt, updatedAt: startedAt, preview: "", steps: [] };
+      rememberRun(runs, run);
 
       function finish(status, result) {
         // The transport gives JSON-RPC errors numeric codes. A lost connection
@@ -168,7 +299,7 @@ function createAntigravityAdapter(options = {}) {
         const event = pluginEvent("run", status, run.preview || status, {
           native_session_id: sessionId, task_id: runId, stop_reason: result.stopReason || "",
         }, `evt-run-${runId}`);
-        transcriptWatcher.notifyLiveUpdate(sessionId);
+        notifyLiveUpdate(sessionId);
         return event;
       }
 
@@ -178,10 +309,13 @@ function createAntigravityAdapter(options = {}) {
       }, (error) => finish("error", { error }));
     }
     if (!run.completedAt) {
-      run.status = handle.status ?? run.status ?? "running";
-      run.preview = handle.preview ?? run.preview;
-      run.steps = handle.steps ?? run.steps;
-      run.updatedAt = nowISO();
+      const status = handle.status ?? run.status ?? "running";
+      const preview = handle.preview ?? run.preview;
+      const steps = handle.steps ?? run.steps;
+      if (run.status && (status !== run.status || preview !== run.preview || JSON.stringify(steps) !== JSON.stringify(run.steps))) {
+        run.updatedAt = handle.updatedAt || nowISO();
+      }
+      Object.assign(run, { status, preview, steps });
     }
     return run;
   }
@@ -213,38 +347,86 @@ function createAntigravityAdapter(options = {}) {
     return acpClient.getAllPendingApprovals().find((approval) => approval.session_id === sid && isLive(approval)) ?? null;
   }
 
-  function runStatus(run, approval) {
+  function latestTranscriptState(sid, parsed) {
+    try {
+      const { steps } = parsed ?? parseTranscriptFile(config.transcriptPath(sid), { fullPath: config.transcriptFullPath(sid) });
+      const turns = buildTurnsFromSteps(steps, { sessionId: sid });
+      const turn = turns.at(-1);
+      if (!turn) return;
+      const fallback = fallbackTurnState(turn);
+      const native = typeof historyMapper.deriveLatestTurnState === "function"
+        ? historyMapper.deriveLatestTurnState(turns) : undefined;
+      return {
+        transport: "transcript",
+        runId: native?.turnId || native?.turn_id || turn.turn_id,
+        anchorId: turn.turn_id,
+        status: native?.status || fallback.status,
+        preview: native?.preview ?? fallback.preview,
+        startedAt: native?.startedAt || native?.started_at || fallback.startedAt,
+        updatedAt: native?.updatedAt || native?.updated_at || fallback.updatedAt,
+        completedAt: native?.completedAt || native?.completed_at || fallback.completedAt,
+        steps: fallback.steps,
+      };
+    } catch (error) {
+      if (error.code !== "EACCES" && error.code !== "EPERM") throw error;
+    }
+  }
+
+  function selectRun(sid, runID) {
+    const active = acpClient.getActiveRun(sid);
+    const runs = sessionRuns.get(sid);
+    if (active && (!runID || active.runId === runID)) {
+      return { ...runs?.get(active.runId), ...active, transport: "acp", interruptible: true };
+    }
+    if (runID) return runs?.get(runID);
+    const run = runs && Array.from(runs.values()).at(-1);
+    const transcript = latestTranscriptState(sid);
+    if (!run) return transcript;
+    if (transcript && transcript.anchorId !== run.transcriptAnchor &&
+        (timestamp(transcript.startedAt) > timestamp(run.startedAt) ||
+          (!timestamp(transcript.startedAt) && run.completedAt && run.transport === "acp"))) {
+      return transcript;
+    }
+    return run;
+  }
+
+  function runStatus(run, approval, activityAt) {
     const blocked = Boolean(approval);
     let status = run?.status || "idle";
     if (blocked) status = "waiting_approval";
     else if (status === "waiting_approval") status = "running";
-    const running = status === "running" || status === "waiting_approval";
+    const interruptible = isRunning(status) && Boolean(run?.interruptible);
     const startedAt = run?.startedAt || "";
     const completedAt = run?.completedAt || "";
+    const updatedAt = timestamp(run?.updatedAt) ? run.updatedAt : activityAt || "";
+    const source = run?.transport === "acp" || approval ? VISIBILITY_SURFACE : "antigravity-" + (run?.transport || "transcript");
+    const preview = run?.preview || "";
     return {
-      status, phase: { status }, preview: run?.preview || "", steps: run?.steps || [],
-      interruptible: running, primary_action: blocked ? "approval" : running ? "interrupt" : "send",
+      status, phase: { id: status, label: status.replaceAll("_", " "), detail: preview, source, updated_at: updatedAt, status },
+      preview, steps: (run?.steps ?? []).map((step) => runtimeStep(step, startedAt)),
+      interruptible, primary_action: blocked ? "approval" : interruptible ? "interrupt" : "send",
       approval_blocked: blocked, turn_id: run?.runId || "", started_at: startedAt, completed_at: completedAt,
-      duration_ms: startedAt ? Math.max(0, (Date.parse(completedAt) || Date.now()) - Date.parse(startedAt)) : 0,
+      duration_ms: timestamp(startedAt) ? Math.max(0, (timestamp(completedAt) || Date.now()) - timestamp(startedAt)) : 0,
     };
   }
 
   function readStatus(session, runID) {
     const sid = sessionID(session);
-    const run = lookupRun(sid, runID);
+    const run = selectRun(sid, runID);
     if (runID && !run) throw new Error(`run not found: ${runID}`);
     const approval = liveApproval(sid);
     const otherRun = runID && approval?.run_id && approval.run_id !== runID;
-    return runStatus(run, otherRun ? null : approval);
+    return runStatus(run, otherRun ? null : approval, metadata.get(sid)?.updatedAt);
   }
 
   function detailSnapshot(session, approval) {
     const sid = sessionID(session);
     const meta = metadata.get(sid);
-    const status = runStatus(lookupRun(sid), approval);
-    const run = sessionRuns.get(sid)?.get(status.turn_id);
+    const status = runStatus(selectRun(sid), approval, meta?.updatedAt);
+    const conversationID = conversations.get(sid);
     return {
-      conversation_id: conversations.get(sid) || sid, plugin_id: PLUGIN_ID, title: meta?.title || sid,
+      ...(trimmed(conversationID) ? { conversation_id: conversationID } : {}),
+      plugin_id: PLUGIN_ID, title: meta?.title || sid,
       cwd: session.Cwd || meta?.cwd || config.defaultCwd, pinned: false,
       current_model: null, current_reasoning: null, current_permission: null,
       model_options: [], reasoning_options: [], permission_options: [], interactive_controls: [],
@@ -254,9 +436,9 @@ function createAntigravityAdapter(options = {}) {
         task_id: status.turn_id, status: status.status, summary: status.preview || status.status, preview: status.preview,
         interruptible: status.interruptible, can_queue: false, approval_blocked: Boolean(approval),
         approval_request_id: approval?.approval_request_id || "", started_at: status.started_at,
-        updated_at: run?.updatedAt || meta?.updatedAt || "", completed_at: status.completed_at,
+        updated_at: status.phase.updated_at, completed_at: status.completed_at,
       },
-      updated_at: Date.now(),
+      updated_at: timestamp(status.phase.updated_at),
     };
   }
 
@@ -279,7 +461,8 @@ function createAntigravityAdapter(options = {}) {
     const { Session, Receipt, Visibility } = record;
     if (record.rejected) {
       const reason = record.rejection_reason || "prompt_rejected";
-      const evidence = Visibility?.Marker && Session && transcriptEvidence(Session.NativeSessionID, Visibility.Marker);
+      const evidence = Visibility?.Marker && Session &&
+        transcriptEvidence(Session.NativeSessionID, Visibility.Marker, record.transcriptCheck);
       if (!evidence) throw new Error(reason);
       return {
         Session, Receipt: { ...Receipt, Accepted: false, Visible: true, Detail: reason },
@@ -303,12 +486,45 @@ function createAntigravityAdapter(options = {}) {
     if (run) return sessionRecord(dedupeStore.get(run.messageID), sid) ?? run.record;
   }
 
-  function transcriptEvidence(sid, marker) {
-    return checkTranscriptVisibility(config.transcriptPath(sid), marker, { fullPath: config.transcriptFullPath(sid) }).evidence;
+  function transcriptRows(parsed, marker) {
+    return parsed.steps.filter((step) => {
+      if (step.type === "SYSTEM_MESSAGE" || (step.type !== "USER_INPUT" && step.source !== "USER_EXPLICIT")) return false;
+      const text = historyMapper.stripUserRequestEnvelope(contentText(step.content ?? step.text ?? step.input));
+      return text.includes(marker);
+    });
   }
 
-  function acceptanceEvidence(sid, runId) {
-    return runId ? `Antigravity ACP accepted prompt ${runId} for session ${sid}` : "";
+  function beginTranscriptCheck(sid, marker) {
+    const parsed = parseTranscriptFile(config.transcriptPath(sid), { fullPath: config.transcriptFullPath(sid) });
+    return {
+      sinceMs: Date.now(),
+      previousMatches: transcriptRows(parsed, marker).map((step) => String(step.step_index)),
+      anchorId: latestTranscriptState(sid, parsed)?.anchorId || "",
+    };
+  }
+
+  function transcriptEvidence(sid, marker, check, anchorId) {
+    const path = config.transcriptPath(sid);
+    const options = { fullPath: config.transcriptFullPath(sid), sinceMs: check?.sinceMs };
+    const found = checkTranscriptVisibility(path, marker, options).evidence;
+    if (!check) return found;
+
+    // Older mappers ignore sinceMs. Undated legacy rows need a pre-submit
+    // baseline to distinguish a repeated prompt from a newly appended one.
+    const parsed = parseTranscriptFile(path, options);
+    const match = transcriptRows(parsed, marker).find((step) => {
+      if (anchorId && "turn-" + step.step_index !== anchorId) return false;
+      const time = timestamp(step.started_at ?? step.timestamp ?? step.created_at);
+      return time ? time >= check.sinceMs : !check.previousMatches.includes(String(step.step_index));
+    });
+    if (!match) return "";
+    const evidence = path + " step_index=" + match.step_index;
+    return found === evidence ? found : evidence;
+  }
+
+  function acceptanceEvidence(sid, runId, transport) {
+    const source = transport === "sidecar" ? "Antigravity Sidecar" : "Antigravity ACP";
+    return runId ? source + " accepted prompt " + runId + " for session " + sid : "";
   }
 
   function visibility(marker, evidence, failureReason = "marker not found in transcript or accepted prompts") {
@@ -320,18 +536,19 @@ function createAntigravityAdapter(options = {}) {
 
   function verifyVisibility(session, marker) {
     const sid = sessionID(session);
-    const evidence = transcriptEvidence(sid, marker);
-    if (evidence) return visibility(marker, evidence);
     const record = findSubmission(sid, marker);
+    const evidence = record?.transcriptCheck
+      ? transcriptEvidence(sid, record.Visibility.Marker, record.transcriptCheck) : transcriptEvidence(sid, marker);
+    if (evidence) return visibility(marker, evidence);
     if (record?.rejected) return visibility(marker, "", record.rejection_reason || "prompt_rejected");
-    return visibility(marker, acceptanceEvidence(sid, record?.Receipt?.NativeMessageID));
+    return visibility(marker, acceptanceEvidence(sid, record?.Receipt?.NativeMessageID, record?.transport));
   }
 
-  async function waitForTranscript(sid, marker) {
+  async function waitForTranscript(run, marker) {
     const deadline = Date.now() + Math.min(config.visibilityTimeoutMs, TRANSCRIPT_GRACE_MS);
-    while (Date.now() < deadline) {
+    while (!closed && !run.rejectionReason && Date.now() < deadline) {
       await delay(Math.min(40, deadline - Date.now()));
-      const evidence = transcriptEvidence(sid, marker);
+      const evidence = transcriptEvidence(run.sessionId, marker, run.transcriptCheck);
       if (evidence) return evidence;
     }
     return "";
@@ -381,8 +598,44 @@ function createAntigravityAdapter(options = {}) {
     return loading;
   }
 
+  function trackSidecarRun(sid, messageID, marker, transcriptCheck) {
+    const startedAt = new Date(transcriptCheck.sinceMs).toISOString();
+    const completion = Promise.withResolvers();
+    const run = {
+      sessionId: sid, runId: randomUUID(), transport: "sidecar", interruptible: false,
+      messageID, startedAt, updatedAt: startedAt, status: "running", done: completion.promise,
+      transcriptCheck, transcriptAnchor: transcriptCheck.anchorId,
+    };
+    const stopWatching = transcriptWatcher.watchSession(sid, observe);
+    function finish(status, stopReason) {
+      if (run.completedAt) return;
+      run.status = status;
+      run.completedAt = run.updatedAt;
+      stopWatching();
+      completion.resolve(pluginEvent("run", status, run.preview || status, {
+        native_session_id: sid, task_id: run.runId, stop_reason: stopReason,
+      }, "evt-run-" + run.runId));
+    }
+    run.stop = () => finish("error", "tracking_ended");
+    rememberRun(sessionRunRecords(sid), run);
+
+    function observe() {
+      const state = latestTranscriptState(sid);
+      if (!state || !transcriptEvidence(sid, marker, transcriptCheck, state.anchorId)) return;
+      run.transcriptAnchor = state.anchorId;
+      run.preview = state.preview;
+      run.steps = state.steps;
+      run.updatedAt = timestamp(state.updatedAt) ? state.updatedAt : run.updatedAt;
+      if (!isRunning(state.status)) finish(state.status, "");
+      publishState(sid);
+    }
+    observe();
+    return run;
+  }
+
   async function deliver(session, cwd, message, id, draftID) {
     ensureOpen();
+    const existingSession = Boolean(session);
     if (!session) {
       const { sessionId } = await acpClient.newSession({ cwd });
       session = nativeSession(sessionId, cwd);
@@ -392,32 +645,47 @@ function createAntigravityAdapter(options = {}) {
       dedupeStore.set(id, { Session: session });
     }
     const sid = sessionID(session);
+    const marker = message.Text?.trim() ? message.Text : id;
     let run = Array.from(sessionRuns.get(sid)?.values() ?? []).find((item) => item.messageID === id);
+    if (!run && existingSession && sidecarBridge) {
+      const check = beginTranscriptCheck(sid, marker);
+      const result = await sidecarBridge.sendMessage({ sessionId: sid, text: message.Text ?? "", title: "Prism" });
+      if (result.delivered) {
+        run = trackSidecarRun(sid, id, marker, check);
+        notifyLiveUpdate(sid);
+      } else if (!result.fallbackToAcp) {
+        throw new Error(result.reason || "Antigravity Sidecar did not accept the message");
+      }
+    }
     if (!run) {
       ensureOpen();
       await prepareSession(sid, session.Cwd);
       ensureOpen();
+      const check = beginTranscriptCheck(sid, marker);
       const handle = await acpClient.promptAsync({ sessionId: sid, text: message.Text, runId: randomUUID() });
       run = trackRun(handle);
-      run.messageID = id;
-      transcriptWatcher.notifyLiveUpdate(sid);
+      Object.assign(run, { messageID: id, transcriptCheck: check, transcriptAnchor: check.anchorId });
+      notifyLiveUpdate(sid);
     }
-    const marker = message.Text?.trim() ? message.Text : id;
-    let evidence = transcriptEvidence(sid, marker);
+    let evidence = transcriptEvidence(sid, marker, run.transcriptCheck);
     const result = {
       ...(draftID ? { draft_id: draftID } : {}),
+      transport: run.transport, transcriptCheck: run.transcriptCheck,
       Session: session,
       Receipt: {
         NativeMessageID: run.runId, CanonicalNativeSessionID: sid, CanonicalNativeThreadID: sid,
-        Accepted: true, Visible: true, Detail: "submitted to Antigravity ACP",
+        Accepted: true, Visible: true, Detail: run.transport === "sidecar"
+          ? "submitted via Antigravity Sidecar (agentapi)" : "submitted to Antigravity ACP",
       },
-      Visibility: visibility(marker, evidence || acceptanceEvidence(sid, run.runId)),
+      Visibility: visibility(marker, evidence || acceptanceEvidence(sid, run.runId, run.transport)),
     };
     // A restart during the transcript flush window must reuse the accepted prompt.
     persistReceipt(run, result);
     indexMessage(sid, id);
-    if (!evidence && existsSync(config.transcriptPath(sid))) {
-      evidence = await waitForTranscript(sid, marker);
+    if (!run.rejectionReason && run.transport === "acp" && !existsSync(config.transcriptPath(sid))) {
+      await Promise.race([run.done, delay(Math.min(config.visibilityTimeoutMs, TRANSCRIPT_GRACE_MS))]);
+    } else if (!evidence || (run.transport === "acp" && !run.completedAt)) {
+      evidence = await waitForTranscript(run, marker) || evidence;
       if (evidence && !run.rejectionReason) {
         persistReceipt(run, { ...result, Visibility: visibility(marker, evidence) });
       }
@@ -426,6 +694,7 @@ function createAntigravityAdapter(options = {}) {
   }
 
   async function submit(session, cwd, message, draftID) {
+    rejectAttachments(message);
     const id = required(message?.PrismMessageID, "Message.PrismMessageID");
     const prior = dedupeStore.get(id);
     const saved = sessionRecord(prior, session?.NativeSessionID);
@@ -453,6 +722,7 @@ function createAntigravityAdapter(options = {}) {
   }
 
   async function startDraftWithMessage(req) {
+    rejectAttachments(req?.Message);
     const draftID = trimmed(req?.DraftID);
     const id = trimmed(req?.Message?.PrismMessageID);
     const saved = id && dedupeStore.get(id);
@@ -500,57 +770,148 @@ function createAntigravityAdapter(options = {}) {
 
   function subscribe(session, signal) {
     const sid = sessionID(session);
-    const bus = new EventEmitter();
-    const queue = on(bus, "event");
-    let stopped = false;
-    let unwatch;
-
-    function publish(requiredApproval) {
-      const detail = detailSnapshot(session, requiredApproval || liveApproval(sid));
-      const { status, summary } = detail.run;
-      if (requiredApproval) {
-        bus.emit("event", pluginEvent("approval.required", "waiting_approval", requiredApproval.tool_call?.title || summary,
-          { approval: requiredApproval, detail_snapshot: detail }));
-      }
-      bus.emit("event", pluginEvent("desktop.state.changed", status, summary, { detail_snapshot: detail }));
-    }
-
-    function stop() {
-      if (!stopped) {
-        stopped = true;
-        signal?.removeEventListener("abort", stop);
-        unwatch?.();
-        const listeners = subscribers.get(sid);
-        listeners?.delete(listener);
-        if (!listeners?.size) subscribers.delete(sid);
-        queue.return();
-      }
-      return Promise.resolve({ done: true });
-    }
-
-    const listener = { publish, stop };
-    const stream = {
-      [Symbol.asyncIterator]: () => stream,
-      async next() {
-        if (stopped) return { done: true };
-        const { done, value } = await queue.next();
-        return done || stopped ? { done: true } : { done: false, value: value[0] };
-      },
-      return: stop,
-    };
-    if (closed || signal?.aborted) stop();
+    const stream = eventSubscription(signal, () => {
+      listener.unwatch?.();
+      const listeners = subscribers.get(sid);
+      listeners?.delete(listener);
+      if (!listeners?.size) subscribers.delete(sid);
+    });
+    const publish = sessionPublisher(stream.publish);
+    const listener = { stop: stream.stop, publish: (approval) => publish(session, approval) };
+    if (closed || signal?.aborted) stream.stop();
     else {
-      unwatch = transcriptWatcher.watchSession(sid, () => publish());
+      listener.unwatch = transcriptWatcher.watchSession(sid, () => listener.publish());
       if (!subscribers.has(sid)) subscribers.set(sid, new Set());
       subscribers.get(sid).add(listener);
-      signal?.addEventListener("abort", stop, { once: true });
-      publish(liveApproval(sid));
+      listener.publish();
     }
-    return stream;
+    return stream.stream;
+  }
+
+  function sessionPublisher(emit, pluginWide = false) {
+    let previous;
+    let approvalID;
+    return (session, requiredApproval) => {
+      const sid = sessionID(session);
+      const detail = detailSnapshot(session, requiredApproval || liveApproval(sid));
+      const { status, summary } = detail.run;
+      const payload = { detail_snapshot: detail };
+      if (pluginWide) {
+        payload.native_session = {
+          plugin_id: PLUGIN_ID, native_session_id: sid, native_thread_id: sid,
+          surface: VISIBILITY_SURFACE, endpoint, cwd: detail.cwd,
+        };
+      }
+      const approval = detail.approval;
+      if (approval && approval.approval_request_id !== approvalID) {
+        emit(pluginEvent("approval.required", "waiting_approval", approval.tool_call?.title || summary, { ...payload, approval }));
+      }
+      approvalID = approval?.approval_request_id;
+
+      const { updated_at: observedAt, run: runDetail, ...semanticDetail } = detail;
+      const { updated_at: progressAt, ...semanticRun } = runDetail;
+      const fingerprint = JSON.stringify([semanticDetail, semanticRun]);
+      if (fingerprint !== previous) {
+        previous = fingerprint;
+        emit(pluginEvent("desktop.state.changed", status, summary, payload));
+      }
+    };
+  }
+
+  function subscribePlugin(signal) {
+    const sessions = new Map();
+    let directoryFingerprint;
+    let unwatchDirectories;
+    let reconciling = false;
+    const stream = eventSubscription(signal, () => {
+      unwatchDirectories?.();
+      pluginSubscribers.delete(subscription);
+      for (const entry of sessions.values()) entry.unwatch();
+      sessions.clear();
+    });
+    const subscription = {
+      stop: stream.stop,
+      publish(sid, approval) {
+        const entry = sessions.get(sid);
+        if (entry) entry.publish(entry.session, approval);
+        else reconcile();
+      },
+      notify(sid) {
+        if (!sessions.has(sid)) reconcile();
+      },
+      refresh() {
+        for (const entry of sessions.values()) {
+          if (entry.published || liveApproval(entry.session.NativeSessionID)) entry.publish(entry.session);
+        }
+      },
+    };
+
+    async function reconcile() {
+      if (reconciling || stream.isStopped()) return;
+      reconciling = true;
+      try {
+        const hints = await listSessions();
+        if (stream.isStopped()) return;
+        const fingerprint = JSON.stringify(hints.map((hint) => [
+          hint.NativeSessionID, hint.Title, hint.Cwd, metadata.get(hint.NativeSessionID)?.updatedAt || "",
+        ]).sort(([a], [b]) => a.localeCompare(b)));
+        if (directoryFingerprint !== undefined && fingerprint !== directoryFingerprint) {
+          stream.publish(pluginEvent("desktop.session.directory.reconciled", "idle",
+            "Antigravity main session directory updated", { source: VISIBILITY_SURFACE }));
+        }
+        directoryFingerprint = fingerprint;
+        const present = new Set(hints.map((hint) => hint.NativeSessionID));
+        for (const [sid, entry] of sessions) {
+          if (present.has(sid)) continue;
+          entry.unwatch();
+          sessions.delete(sid);
+        }
+        for (const hint of hints) {
+          const sid = hint.NativeSessionID;
+          let entry = sessions.get(sid);
+          if (!entry) {
+            const publish = sessionPublisher(stream.publish, true);
+            entry = {
+              session: hint, published: false,
+              publish(session, approval) {
+                entry.published = true;
+                publish(session, approval);
+              },
+            };
+            entry.unwatch = transcriptWatcher.watchSession(sid, () => entry.publish(entry.session));
+            sessions.set(sid, entry);
+          }
+          entry.session = hint;
+          if (hint.Active || entry.published) entry.publish(hint);
+        }
+      } catch {
+        // A disconnected ACP session list is retried by the directory watcher.
+      } finally {
+        reconciling = false;
+      }
+    }
+
+    if (closed || signal?.aborted) stream.stop();
+    else {
+      pluginSubscribers.add(subscription);
+      const directories = [config.conversationsDir, config.brainDir];
+      const watchOptions = { debounceMs: config.directoryWatchDebounceMs, pollIntervalMs: config.directoryPollIntervalMs };
+      const watchDirectories = transcriptWatcher.watchDirectories ?? transcriptWatchers.watchDirectories;
+      unwatchDirectories = typeof watchDirectories === "function"
+        ? watchDirectories(directories, reconcile, watchOptions) : watchSessionDirectories(directories, reconcile, watchOptions);
+      reconcile();
+    }
+    return stream.stream;
   }
 
   function publishState(sid, approval) {
     for (const sub of subscribers.get(sid) ?? []) sub.publish(approval);
+    for (const sub of pluginSubscribers) sub.publish(sid, approval);
+  }
+
+  function notifyLiveUpdate(sid) {
+    transcriptWatcher.notifyLiveUpdate(sid);
+    for (const sub of pluginSubscribers) sub.notify(sid);
   }
 
   async function interrupt(session, taskID) {
@@ -574,7 +935,7 @@ function createAntigravityAdapter(options = {}) {
 
   function runChanged(run) {
     trackRun(run);
-    transcriptWatcher.notifyLiveUpdate(run.sessionId);
+    notifyLiveUpdate(run.sessionId);
   }
   const handlers = {
     "run.started": runChanged,
@@ -583,7 +944,10 @@ function createAntigravityAdapter(options = {}) {
     "approval.cleared": ({ session_id }) => publishState(session_id, liveApproval(session_id)),
     disconnected: () => {
       loadedSessions.clear();
-      for (const sid of subscribers.keys()) publishState(sid);
+      for (const [sid, listeners] of subscribers) {
+        for (const sub of listeners) sub.publish(liveApproval(sid));
+      }
+      for (const sub of pluginSubscribers) sub.refresh();
     },
   };
   for (const [event, handler] of Object.entries(handlers)) acpClient.on(event, handler);
@@ -593,6 +957,10 @@ function createAntigravityAdapter(options = {}) {
     closed = true;
     for (const listeners of subscribers.values()) {
       for (const sub of listeners) sub.stop();
+    }
+    for (const sub of pluginSubscribers) sub.stop();
+    for (const runs of sessionRuns.values()) {
+      for (const run of runs.values()) run.stop?.();
     }
     for (const [event, handler] of Object.entries(handlers)) acpClient.off(event, handler);
     loadedSessions.clear();
@@ -607,7 +975,7 @@ function createAntigravityAdapter(options = {}) {
   return {
     id: () => PLUGIN_ID, probe, discover, listSessions, attachSession, openDraft, controlDraft,
     startDraftWithMessage, startSessionWithMessage, send, verifyVisibility, waitForRun, interrupt,
-    resolveApproval, readDetail, readStatus, readHistoryStream, subscribe, close,
+    resolveApproval, readDetail, readStatus, readHistoryStream, subscribe, subscribePlugin, close,
   };
 }
 

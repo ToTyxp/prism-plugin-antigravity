@@ -33,7 +33,7 @@ capabilities:
   can_approval: true
   can_forward_sync: true
   can_reverse_sync: true
-  can_plugin_wide_watch: false
+  can_plugin_wide_watch: true
   can_wait_run: true
   can_read_status: true
   can_control_session: false

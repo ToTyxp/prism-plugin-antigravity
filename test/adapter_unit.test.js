@@ -6,10 +6,12 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
+const { setTimeout: delay } = require("node:timers/promises");
 const { createAcpClient } = require("../src/acp_client");
 const { createAntigravityAdapter } = require("../src/adapter");
 const { resolveConfig } = require("../src/config");
 const { createDedupeStore } = require("../src/dedupe_store");
+const { createTranscriptWatcher } = require("../src/transcript_watcher");
 
 const root = path.resolve(__dirname, "..");
 const timeoutMs = 15000;
@@ -65,6 +67,11 @@ function mockAgy() {
           { sessionId: "desktop", title: "private desktop title", cwd: dir, updatedAt: "2026-02-01T10:00:00Z" },
           { sessionId: "other" },
         ];
+        const directory = path.join(process.env.PRISM_ANTIGRAVITY_GEMINI_DIR, "antigravity", "conversations");
+        for (const file of fs.readdirSync(directory)) {
+          const session = JSON.parse(fs.readFileSync(path.join(directory, file), "utf8"));
+          if (session.trajectory_type === 4) sessions.push(session);
+        }
         for (const row of disk()) {
           if (row.created) sessions.push({ sessionId: row.created, cwd: row.cwd });
         }
@@ -87,6 +94,11 @@ function mockAgy() {
         if (text === "RPC failure") return write({ id, error: { code: -32001, message: "prompt failed" } });
         if (!text.startsWith("approval")) return reply(id, { stopReason: "end_turn" });
         chunk(sid, "agent_message_chunk", "preview ");
+        write({ method: "session/update", params: { sessionId: sid, update: {
+          sessionUpdate: "tool_call", toolCallId: "tool", title: "Inspect file",
+          content: [{ type: "text", text: "Inspecting the file" }],
+          timestamp: "2026-02-01T10:00:01.000Z",
+        } } });
         const permissionId = "permission-" + id;
         pending.set(permissionId, { id, sid, disconnect: text === "approval then disconnect", rejectPrompt: text === "approval then reject" });
         return write({ id: permissionId, method: "session/request_permission", params: {
@@ -118,8 +130,10 @@ function fixture(t) {
   const gemini = path.join(dir, "profile");
   const bin = path.join(dir, "agy");
   const transcript = path.join(gemini, "antigravity", "brain", "desktop", ".system_generated", "logs", "transcript.jsonl");
+  const directory = path.join(gemini, "antigravity", "conversations");
   const append = (...steps) => fs.appendFileSync(transcript, steps.map((step) => JSON.stringify(step) + "\n").join(""));
   fs.mkdirSync(path.dirname(transcript), { recursive: true });
+  fs.mkdirSync(directory, { recursive: true });
   append(userStep(0, "private desktop question"), planner(1, "first answer"), userStep(2, "latest"), planner(3, "writing", "RUNNING"));
   fs.writeFileSync(bin, "#!/usr/bin/env node\n(" + mockAgy.toString() + ")();\n", { mode: 0o700 });
   const log = path.join(dir, "acp.jsonl");
@@ -130,6 +144,7 @@ function fixture(t) {
     PRISM_ANTIGRAVITY_DEFAULT_CWD: dir, PRISM_ANTIGRAVITY_STATE_DIR: path.join(dir, "state"),
     PRISM_ANTIGRAVITY_SKIP_PERMISSIONS: "0", PRISM_ANTIGRAVITY_SANDBOX: "0",
     PRISM_ANTIGRAVITY_VISIBILITY_TIMEOUT_MS: "100", PRISM_ANTIGRAVITY_REQUEST_TIMEOUT_MS: "10000",
+    PRISM_ANTIGRAVITY_DIR_DEBOUNCE_MS: "30", PRISM_ANTIGRAVITY_DIR_POLL_MS: "250",
   };
   const cleanup = [];
   t.after(async () => {
@@ -141,6 +156,7 @@ function fixture(t) {
   });
   return {
     env, dir, bin, append, cleanup,
+    addDesktopSession: (session) => fs.writeFileSync(path.join(directory, session.sessionId + ".json"), JSON.stringify(session)),
     audit: () => fs.readFileSync(log, "utf8").trim().split("\n").filter(Boolean).map(JSON.parse),
   };
 }
@@ -164,9 +180,10 @@ if (require.main === module) {
     const f = fixture(t);
     const adapter = createAntigravityAdapter({ env: f.env, childEnv: f.env });
     f.cleanup.push(adapter.close);
-    const { resolveApproval, readStatus } = adapter;
+    const { subscribePlugin, resolveApproval, readStatus } = adapter;
     assert.equal(adapter.id(), "antigravity");
-    assert.equal(adapter.subscribePlugin, undefined);
+    const plugin = subscribePlugin();
+    assert.equal((await plugin.next()).value.Payload.native_session.native_session_id, "desktop");
     const session = await adapter.attachSession({ NativeThreadID: "desktop", PrismConversationID: "conversation" });
     const other = { NativeSessionID: "other" };
     const controller = new AbortController();
@@ -194,6 +211,93 @@ if (require.main === module) {
     const pending = stream.next();
     await adapter.close();
     assert.deepEqual(await pending, { done: true });
+    assert.deepEqual(await plugin.next(), { done: true });
+  });
+
+  test("Desktop state is untethered before attach and repeats only on semantic change", { timeout: timeoutMs }, async (t) => {
+    const f = fixture(t);
+    const config = resolveConfig(f.env);
+    const transcriptWatcher = createTranscriptWatcher({
+      getTranscriptPath: config.transcriptPath, getTranscriptFullPath: config.transcriptFullPath, pollIntervalMs: 50,
+    });
+    const adapter = startAdapter(f, { transcriptWatcher, sidecarBridge: null });
+    const session = { NativeSessionID: "desktop" };
+    const updatedAt = "2026-02-01T10:00:03.000Z";
+    f.append({ ...userStep(2, "latest"), timestamp: "2026-02-01T10:00:00.000Z" },
+      { ...planner(3, "Working", "RUNNING"), timestamp: updatedAt });
+    const [hint] = await adapter.listSessions();
+    const detail = adapter.readDetail(session);
+    assert.equal(hint.Active, true);
+    assert.equal(Object.hasOwn(detail, "conversation_id"), false);
+    assert.equal(detail.run.status, "running");
+    assert.equal(detail.run.interruptible, false);
+    assert.equal(detail.primary_action, "send");
+    assert.equal(detail.updated_at, Date.parse(updatedAt));
+    assert.equal(adapter.readStatus(session).status, "running");
+
+    const stream = adapter.subscribe(session);
+    assert.deepEqual((await stream.next()).value.Payload.detail_snapshot, detail);
+    const next = stream.next();
+    transcriptWatcher.notifyLiveUpdate("desktop");
+    transcriptWatcher.notifyLiveUpdate("desktop");
+    f.append({ ...planner(3, "Working", "RUNNING"), timestamp: "2026-02-01T10:00:04.000Z" });
+    transcriptWatcher.notifyLiveUpdate("desktop");
+    assert.equal(await Promise.race([next.then(() => "event"), delay(20, "quiet")]), "quiet");
+    f.append({ ...planner(3, "Finished"), timestamp: "2026-02-01T10:00:05.000Z" });
+    transcriptWatcher.notifyLiveUpdate("desktop");
+    assert.equal((await next).value.Status, "completed");
+    assert.equal((await adapter.listSessions())[0].Active, false);
+    await stream.return();
+  });
+
+  test("Sidecar sends are deduplicated, tracked from fresh transcript rows and fall back to ACP", { timeout: timeoutMs }, async (t) => {
+    const f = fixture(t);
+    const sidecarBridge = {
+      async sendMessage({ sessionId, text, title }) {
+        assert.deepEqual({ sessionId, title }, { sessionId: "desktop", title: "Prism" });
+        if (text === "latest") return { delivered: true };
+        return { delivered: false, fallbackToAcp: true, code: text };
+      },
+    };
+    t.mock.method(sidecarBridge, "sendMessage");
+    const adapter = startAdapter(f, { sidecarBridge, pollIntervalMs: 20 });
+    const session = { NativeSessionID: "desktop" };
+    const request = { PrismMessageID: "sidecar", Text: "latest" };
+    const receipt = await adapter.send(session, request);
+    assert.equal(receipt.Detail, "submitted via Antigravity Sidecar (agentapi)");
+    assert.equal(receipt.Accepted && receipt.Visible, true);
+    assert.deepEqual(await adapter.send(session, request), receipt);
+    assert.equal(sidecarBridge.sendMessage.mock.callCount(), 1);
+    assert.deepEqual(f.audit(), []);
+    assert.match(adapter.verifyVisibility(session, "latest").Evidence, /Sidecar accepted/);
+    assert.equal(adapter.readStatus(session).status, "running");
+    assert.equal(adapter.readStatus(session).interruptible, false);
+    assert.equal(adapter.readDetail(session).primary_action, "send");
+
+    f.append(userStep(4, "latest"), planner(5, "Finished on Desktop"));
+    assert.equal((await adapter.waitForRun(session, receipt.NativeMessageID)).Status, "completed");
+    assert.match(adapter.verifyVisibility(session, "latest").Evidence, /step_index=4/);
+    assert.equal(adapter.readStatus(session).status, "completed");
+    for (const code of ["ENOENT", "project_mismatch"]) {
+      const fallback = await adapter.send(session, { PrismMessageID: code, Text: code });
+      assert.equal(fallback.Detail, "submitted to Antigravity ACP");
+      assert.equal((await adapter.waitForRun(session, fallback.NativeMessageID)).Status, "completed");
+    }
+    assert.equal(f.audit().filter((item) => item.method === "session/prompt").length, 2);
+  });
+
+  test("attachments are rejected before allocating a session or attempting either transport", async (t) => {
+    const f = fixture(t);
+    const sidecarBridge = { sendMessage: t.mock.fn() };
+    const adapter = startAdapter(f, { sidecarBridge });
+    const Message = { PrismMessageID: "attachment", Text: "look", Attachments: [{ name: "image.png" }] };
+    const error = { message: "attachments_unsupported: Antigravity plugin only supports text messages" };
+    adapter.openDraft({ DraftID: "attachment-draft" });
+    await assert.rejects(adapter.startSessionWithMessage({ Message }), error);
+    await assert.rejects(adapter.startDraftWithMessage({ DraftID: "attachment-draft", Message }), error);
+    await assert.rejects(adapter.send({ NativeSessionID: "desktop" }, Message), error);
+    assert.equal(sidecarBridge.sendMessage.mock.callCount(), 0);
+    assert.deepEqual(f.audit(), []);
   });
 
   test("a stale task cannot interrupt the current run or clear its approval", async (t) => {

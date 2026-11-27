@@ -25,8 +25,14 @@ test("default ACP arguments and transcripts use the Antigravity app data directo
   assert.equal(config.appDataDir, "antigravity");
   assert.equal(config.dataDir, dataDir);
   assert.equal(config.brainDir, path.join(dataDir, "brain"));
+  assert.equal(config.conversationsDir, path.join(dataDir, "conversations"));
   assert.equal(config.stateDir, stateDir);
   assert.equal(config.dedupeFilePath, path.join(stateDir, "message-dedupe.json"));
+  assert.equal(config.sidecarSocketPath, path.join(stateDir, "antigravity-sidecar.sock"));
+  assert.equal(config.sidecarTokenPath, path.join(stateDir, "antigravity-sidecar.token"));
+  assert.equal(config.sidecarTimeoutMs, 5000);
+  assert.equal(config.directoryWatchDebounceMs, 500);
+  assert.equal(config.directoryPollIntervalMs, 15000);
   assert.equal(config.defaultCwd, config.homeDir);
   assert.equal(config.requestTimeoutMs, 30000);
   assert.equal(config.visibilityTimeoutMs, 12000);
@@ -48,6 +54,11 @@ test("relative Gemini directory and custom app data directory drive ACP and both
     PRISM_ANTIGRAVITY_DEFAULT_CWD: " " + cwd + " ",
     PRISM_ANTIGRAVITY_REQUEST_TIMEOUT_MS: " 800 ",
     PRISM_ANTIGRAVITY_VISIBILITY_TIMEOUT_MS: "400",
+    PRISM_ANTIGRAVITY_SIDECAR_SOCKET: " " + path.join(stateDir, "custom.sock") + " ",
+    PRISM_ANTIGRAVITY_SIDECAR_TOKEN_FILE: " " + path.join(stateDir, "custom.token") + " ",
+    PRISM_ANTIGRAVITY_SIDECAR_TIMEOUT_MS: " 500 ",
+    PRISM_ANTIGRAVITY_DIR_DEBOUNCE_MS: "75",
+    PRISM_ANTIGRAVITY_DIR_POLL_MS: "2000",
     PRISM_ANTIGRAVITY_SKIP_PERMISSIONS: "1",
     PRISM_ANTIGRAVITY_SANDBOX: "On",
   }, { homeDir, existsSync: () => assert.fail("An explicit agy binary takes precedence") });
@@ -63,6 +74,11 @@ test("relative Gemini directory and custom app data directory drive ACP and both
   assert.equal(config.defaultCwd, cwd);
   assert.equal(config.requestTimeoutMs, 800);
   assert.equal(config.visibilityTimeoutMs, 400);
+  assert.equal(config.sidecarSocketPath, path.join(stateDir, "custom.sock"));
+  assert.equal(config.sidecarTokenPath, path.join(stateDir, "custom.token"));
+  assert.equal(config.sidecarTimeoutMs, 500);
+  assert.equal(config.directoryWatchDebounceMs, 75);
+  assert.equal(config.directoryPollIntervalMs, 2000);
   assert.deepEqual(config.buildAcpArgs(), [
     "acp", "--stdio", "--gemini-dir", "profile", "--app-data-dir", "desktop", "--dangerously-skip-permissions", "--sandbox",
   ]);
@@ -104,9 +120,15 @@ test("invalid timeouts fall back to their defaults", () => {
     const config = resolveConfig({
       PRISM_ANTIGRAVITY_REQUEST_TIMEOUT_MS: value,
       PRISM_ANTIGRAVITY_VISIBILITY_TIMEOUT_MS: value,
+      PRISM_ANTIGRAVITY_SIDECAR_TIMEOUT_MS: value,
+      PRISM_ANTIGRAVITY_DIR_DEBOUNCE_MS: value,
+      PRISM_ANTIGRAVITY_DIR_POLL_MS: value,
     }, { existsSync: () => false });
     assert.equal(config.requestTimeoutMs, 30000);
     assert.equal(config.visibilityTimeoutMs, 12000);
+    assert.equal(config.sidecarTimeoutMs, 5000);
+    assert.equal(config.directoryWatchDebounceMs, 500);
+    assert.equal(config.directoryPollIntervalMs, 15000);
   }
 });
 
