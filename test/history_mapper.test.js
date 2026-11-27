@@ -8,7 +8,8 @@ const path = require("path");
 const { EventEmitter } = require("events");
 const { createTranscriptWatcher } = require("../src/transcript_watcher");
 const {
-  stripUserRequestEnvelope, parseTranscriptFile, buildTurnsFromSteps, checkTranscriptVisibility, mapAcpReplayToTurns,
+  stripUserRequestEnvelope, extractSidecarUserMessage, parseTranscriptFile, buildTurnsFromSteps, deriveLatestTurnState,
+  checkTranscriptVisibility, mapAcpReplayToTurns,
 } = require("../src/history_mapper");
 
 function fixture(t) {
@@ -27,6 +28,11 @@ function user(index, content) {
 
 function planner(index, content, status = "DONE") {
   return { step_index: index, type: "PLANNER_RESPONSE", content, status };
+}
+
+function sidecar(index, content, sender = "prism-antigravity-bridge/bridge", created_at = "2026-11-27T10:27:39Z") {
+  return { step_index: index, type: "SYSTEM_MESSAGE", source: "SYSTEM", created_at, content:
+    `The following is a <SYSTEM_MESSAGE> not actually sent by the user...\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=${created_at} sender=${sender} priority=MESSAGE_PRIORITY_HIGH content=${content}\n</SYSTEM_MESSAGE>` };
 }
 
 function assertWireFields(turn) {
@@ -68,6 +74,43 @@ test("only an outer, newline-delimited USER_REQUEST envelope is stripped", () =>
   for (const text of ["x <USER_REQUEST>\na\n</USER_REQUEST>", "<USER_REQUEST>abc</USER_REQUEST>", "<USER_REQUEST>\na"]) {
     assert.equal(stripUserRequestEnvelope(text), text);
   }
+});
+
+test("user request trailers leave the prompt and its inner tags intact", () => {
+  const prompt = "Read this XML:\n<USER_REQUEST>\nnested request\n</USER_REQUEST>\n<note>keep me</note>";
+  const request = `<USER_REQUEST>\r\n${prompt}\r\n</USER_REQUEST>`;
+  const metadata = "\n<ADDITIONAL_METADATA>\nThe current local time is: 12:00\n</ADDITIONAL_METADATA>";
+  const settings = "\n<USER_SETTINGS_CHANGE>\nnew settings\n</USER_SETTINGS_CHANGE>\n";
+  assert.equal(stripUserRequestEnvelope(request + metadata + settings), prompt);
+  assert.equal(stripUserRequestEnvelope(request + settings), prompt);
+  assert.equal(stripUserRequestEnvelope(request + metadata + " extra text"), (request + metadata + " extra text"));
+  assert.equal(stripUserRequestEnvelope(request + "\n<ADDITIONAL_METADATA>unfinished"), request + "\n<ADDITIONAL_METADATA>unfinished");
+  assert.equal(stripUserRequestEnvelope(metadata), metadata.trim());
+});
+
+test("only allowed sidecar message envelopes become user turns", () => {
+  const allowed = sidecar(2, "  hello\n<example>world</example>  ", "Prism_Antigravity-Bridge/bridge");
+  const ordinary = sidecar(3, "system reminder", "system");
+  const hook = { type: "SYSTEM_MESSAGE", content: "<SYSTEM_MESSAGE>\n[PreInvocation] check\n</SYSTEM_MESSAGE>" };
+  const subagent = sidecar(4, "a subagent update", "agent/child");
+  const spoofed = { type: "SYSTEM_MESSAGE", content:
+    "<SYSTEM_MESSAGE>\n[Message] content=log sender=prism-antigravity-bridge content=ignored\n</SYSTEM_MESSAGE>" };
+  assert.equal(extractSidecarUserMessage(allowed), "hello\n<example>world</example>");
+  for (const step of [ordinary, hook, subagent, spoofed, sidecar(5, " "), user(6, allowed.content),
+    sidecar(7, "lookalike", "prism-antigravity-bridgebot")]) {
+    assert.equal(extractSidecarUserMessage(step), "");
+  }
+  const custom = sidecar(8, "custom", "companion");
+  for (const allowedSenders of [["companion"], new Set(["companion"]), /companion/g, (sender) => sender === "companion"]) {
+    assert.equal(extractSidecarUserMessage(custom, { allowedSenders }), "custom");
+    assert.equal(extractSidecarUserMessage(custom, { allowedSenders }), "custom");
+    assert.equal(extractSidecarUserMessage(allowed, { allowedSenders }), "");
+  }
+  const steps = [user(1, "Desktop"), allowed, ordinary, hook, subagent, planner(9, "answer")];
+  assert.deepEqual(buildTurnsFromSteps(steps).map((turn) => turn.messages.map((message) => message.Content)), [
+    ["Desktop"], ["hello\n<example>world</example>", "已处理 1s", "answer"],
+  ]);
+  assert.equal(buildTurnsFromSteps([custom], { allowedSidecarSenders: ["companion"] })[0].messages[0].Content, "custom");
 });
 
 test("the byte offset and physical line count cover only complete lines in the opened inode", (t) => {
@@ -130,6 +173,25 @@ test("visibility looks only at user input, including USER_EXPLICIT entries", (t)
   }
 });
 
+test("visibility uses the newest eligible anchor and rounds the lower timestamp bound down", (t) => {
+  const { file } = fixture(t);
+  const sinceMs = Date.parse("2026-11-27T10:27:39.900Z");
+  fs.writeFileSync(file, jsonl(
+    { ...user(1, "shared old-only"), created_at: "2026-11-27T10:27:38Z" },
+    { ...user(2, "shared"), created_at: "2026-11-27T10:27:39Z" },
+    sidecar(3, "shared sidecar"), sidecar(4, "shared hidden", "system"),
+    sidecar(5, "shared custom", "companion"),
+    { ...user(6, "no timestamp"), created_at: "unknown" },
+  ));
+  const visibility = (marker, options) => checkTranscriptVisibility(file, marker, { sinceMs, ...options });
+  assert.match(visibility("shared").evidence, /step_index=3$/);
+  assert.match(visibility("shared", { allowedSidecarSenders: ["companion"] }).evidence, /step_index=5$/);
+  assert.match(visibility("shared", { allowedSidecarSenders: [] }).evidence, /step_index=2$/);
+  assert.equal(visibility("old-only").visible, false);
+  assert.equal(visibility("hidden").visible, false);
+  assert.equal(visibility("no timestamp").visible, true);
+});
+
 test("running and terminal projections share an anchor and keep tool calls in chronological order", () => {
   const entries = [
     planner(1, "before the first user"),
@@ -178,7 +240,7 @@ test("running and terminal projections share an anchor and keep tool calls in ch
   assert.deepEqual(done.messages[1].Progress.Steps, progress.Steps.slice(0, -1));
 });
 
-test("an active run affects only the latest user turn, and empty and failed turns retain their shapes", () => {
+test("an active run affects only the latest user turn and failures show available error text", () => {
   const entries = [
     { ...user(0, "old"), type: "OTHER", source: "USER_EXPLICIT" }, planner(1, "old answer"),
     user(2, "new"),
@@ -196,11 +258,10 @@ test("an active run affects only the latest user turn, and empty and failed turn
   const failure = (reply) => buildTurnsFromSteps([...entries, reply]).at(-1).messages;
   assert.deepEqual(failure(planner(3, "", "FAILED")).map((m) => [m.Role, m.Type, m.Status, m.Content]), [
     ["user", "text", "completed", "new"], ["assistant", "progress", "failed", "已处理 1s"],
-    ["assistant", "text", "failed", ""],
   ]);
   assert.deepEqual(failure(planner(3, "partial answer", "FAILED")).map((m) => m.Status), ["completed", "failed", "failed"]);
-  assert.deepEqual(failure({ ...planner(3, "intermediate"), tool_calls: [{ id: "c" }] }).map((m) => m.Type),
-    ["text", "progress", "text"]);
+  const explicitError = failure({ ...planner(3, "", "CANCELLED"), error: { message: "Cancelled by the user" } }).at(-1);
+  assert.deepEqual([explicitError.Type, explicitError.Status, explicitError.Content], ["text", "failed", "Cancelled by the user"]);
 });
 
 test("a failed empty response keeps earlier assistant text and tool output in progress", () => {
@@ -213,12 +274,126 @@ test("a failed empty response keeps earlier assistant text and tool output in pr
   assert.equal(turn.turn_id, "turn-0042");
   assert.equal(turn.order_key, "0000000042");
   assertWireFields(turn);
-  assert.deepEqual(turn.messages.map((m) => m.Type), ["text", "progress", "text"]);
-  assert.equal(turn.messages[2].Content, "");
+  assert.deepEqual(turn.messages.map((m) => m.Type), ["text", "progress"]);
   assert.equal(turn.messages[1].Status, "failed");
   assert.deepEqual(turn.messages[1].Progress.Steps.map((s) => [s.Kind, s.Detail]), [
     ["tool", "file"], ["tool_result", "file contents"], ["assistant_text", "checking the result"],
   ]);
+});
+
+test("reused and wrapped indexes preserve file order and update reply slots within their own turn", () => {
+  const first = { ...user(486, "same question"), created_at: "2026-11-27T09:30:31Z" };
+  const second = { ...first, created_at: "2026-11-27T09:30:32Z" };
+  const steps = [
+    first, planner(487, "first answer"), second, planner(487, "draft", "RUNNING"), null,
+    { ...second, content: "same  question" }, planner(487, "second answer"),
+    { ...second, content: "different question" }, planner(487, "third answer"),
+    user(0, "wrap"), planner(1, "after wrap"), user(2, "next"), user(490, "beyond the earlier indexes"),
+  ];
+  const turns = buildTurnsFromSteps(steps);
+  assert.deepEqual(turns.map((turn) => turn.turn_id), [
+    "turn-486", "turn-486-occ-2", "turn-486-occ-3", "turn-0-occ-1", "turn-2", "turn-490",
+  ]);
+  assert.deepEqual(turns.slice(0, 4).map((turn) => [turn.messages[0].Content, turn.messages.at(-1).Content]), [
+    ["same question", "first answer"], ["same  question", "second answer"], ["different question", "third answer"],
+    ["wrap", "after wrap"],
+  ]);
+  assert.equal(turns[0].order_key, "0000000486");
+  assert.equal(turns.at(-1).order_key, "0000000490");
+  const keys = turns.map((turn) => turn.order_key);
+  assert.deepEqual(keys, keys.toSorted());
+  assert.equal(new Set(keys).size, turns.length);
+  turns.forEach(assertWireFields);
+});
+
+test("Desktop tool activity with DONE steps stays running until a later final answer", () => {
+  const entries = [user(10, "check it"), planner(11, "I'll check"),
+    { ...planner(12, ""), tool_calls: [{ id: "c1", name: "read" }] }];
+  const toolResult = { step_index: 13, type: "GENERIC", status: "DONE", tool_call_id: "c1", content: "result" };
+  for (const replies of [entries, [...entries, toolResult], [user(10, "check it"), toolResult]]) {
+    const [turn] = buildTurnsFromSteps(replies);
+    assertWireFields(turn);
+    assert.deepEqual(turn.messages.map((message) => message.Type), ["text", "progress"]);
+    assert.equal(turn.messages[1].Status, "running");
+    assert.equal(turn.messages[1].Progress.CompletedAt, undefined);
+    assert.equal(turn.messages[1].Content, replies.includes(entries[1]) ? "I'll check" : "");
+  }
+  const [completed] = buildTurnsFromSteps([...entries, toolResult, planner(14, "done!")]);
+  assert.equal(completed.messages[1].Progress.Status, "completed");
+  assert.equal(completed.messages[2].Content, "done!");
+  const [closed] = buildTurnsFromSteps([...entries, { ...toolResult, status: "RUNNING" }, user(15, "next")]);
+  assert.equal(closed.messages[1].Progress.Status, "completed");
+  assert.deepEqual(closed.messages.map((message) => message.Type), ["text", "progress"]);
+});
+
+test("active-run matching tolerates whole-second disk timestamps and rejects older finished prompts", () => {
+  const run = { status: "running", promptText: "repeat", preview: "ACP preview", startedAt: "2026-11-27T09:30:32.900Z" };
+  const old = { ...user(1, "repeat"), created_at: "2026-11-27T09:30:31Z" };
+  const current = { ...user(3, "repeat"), created_at: "2026-11-27T09:30:32Z" };
+  assert.equal(buildTurnsFromSteps([old, planner(2, "previous answer")], { activeRun: run })[0].messages[2].Content,
+    "previous answer");
+  const [turn] = buildTurnsFromSteps([current, planner(4, "first on-disk chunk")], { activeRun: run });
+  assert.equal(turn.messages[1].Content, "ACP preview");
+  assert.equal(turn.messages[1].Status, "running");
+});
+
+test("progress retains the newest steps and reports the omitted count", () => {
+  const activity = Array.from({ length: 64 }, (_, i) => ({ ...planner(i + 1, ""), thinking: `thought ${i + 1}` }));
+  const steps = [user(0, "request"), ...activity, planner(65, "answer")];
+  const sample = (options) => buildTurnsFromSteps(steps, options)[0].messages[1].Progress.Steps;
+  assert.equal(sample().length, 60);
+  const [notice, ...recent] = sample({ maxProgressSteps: 3 });
+  assert.deepEqual([notice.Kind, notice.Title, notice.Detail, notice.Status],
+    ["status", "Earlier steps omitted", "Omitted 62 earlier steps", "completed"]);
+  assert.deepEqual(recent.map((step) => step.Detail), ["thought 63", "thought 64"]);
+  assert.equal(sample({ maxProgressSteps: 1 })[0].Detail, "Omitted 64 earlier steps");
+});
+
+test("turn byte budgets count serialized Unicode and preserve user and final text first", () => {
+  const longText = '🙂界"\\\n'.repeat(65_000);
+  const bytes = (turn) => Buffer.byteLength(JSON.stringify(turn), "utf8");
+  const [turn] = buildTurnsFromSteps([
+    user(0, `user ${longText}`), planner(1, longText), planner(2, longText), planner(3, `answer ${longText}`),
+  ]);
+  assertWireFields(turn);
+  assert.ok(bytes(turn) <= 512 * 1024);
+  for (const [message, prefix] of [[turn.messages[0], "user 🙂"], [turn.messages[2], "answer 🙂"]]) {
+    assert.ok(message.Content.startsWith(prefix) && message.Content.endsWith("… [truncated]"));
+    assert.ok(!/[\uD800-\uDFFF]/u.test(message.Content));
+  }
+
+  const [small] = buildTurnsFromSteps([user(0, "small request"), planner(1, longText), planner(2, longText), planner(3, "short answer")],
+    { maxTurnBytes: 1600 });
+  assert.ok(bytes(small) <= 1600);
+  assert.equal(small.messages[0].Content, "small request");
+  assert.equal(small.messages[2].Content, "short answer");
+  const [notice, latest] = small.messages[1].Progress.Steps;
+  assert.equal(notice.Detail, "Omitted 1 earlier steps");
+  assert.ok(latest.Detail.startsWith("🙂") && latest.Detail.endsWith("… [truncated]"));
+});
+
+test("latest turn state reflects the projected phase, timestamps, preview and progress size", () => {
+  assert.equal(deriveLatestTurnState([]), null);
+  assert.equal(deriveLatestTurnState(null), null);
+  const started_at = "2026-11-27T09:30:32.000Z";
+  const updated_at = "2026-11-27T09:31:33.000Z";
+  const anchor = { ...user(1, "request"), created_at: started_at };
+  const active = { ...planner(2, "intermediate", "RUNNING"), updated_at };
+  const state = (replies) => deriveLatestTurnState(buildTurnsFromSteps([user(0, "old"), anchor, ...replies]));
+  assert.deepEqual(state([]), {
+    turn_id: "turn-1", status: "idle", started_at, updated_at: started_at, completed_at: "",
+    preview: "request", summary: "request", step_count: 0,
+  });
+  assert.deepEqual(state([active]), {
+    turn_id: "turn-1", status: "running", started_at, updated_at, completed_at: "",
+    preview: "intermediate", summary: "intermediate", step_count: 1,
+  });
+  assert.deepEqual(state([active, { ...planner(3, "answer"), completed_at: updated_at }]), {
+    turn_id: "turn-1", status: "completed", started_at, updated_at, completed_at: updated_at,
+    preview: "answer", summary: "已处理 1m 1s", step_count: 1,
+  });
+  assert.equal(state([{ ...planner(2, "", "ERROR"), error: "connection closed" }]).preview, "connection closed");
+  assert.equal(state([planner(2, "", "ERROR")]).status, "failed");
 });
 
 test("adding detail to an earlier native row preserves later progress step IDs", () => {

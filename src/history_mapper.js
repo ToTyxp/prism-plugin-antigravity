@@ -3,10 +3,30 @@
 const fs = require("fs");
 const { formatDurationZh } = require("./contracts");
 
+const requestStart = /^<USER_REQUEST>\r?\n/;
+const requestEnd = /^<\/USER_REQUEST>/gm;
+const trailerTag = /\s*<(ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>/y;
+
+function isRequestTrailer(text, start) {
+  let position = start;
+  trailerTag.lastIndex = position;
+  for (let opening; (opening = trailerTag.exec(text)); trailerTag.lastIndex = position) {
+    const closing = `</${opening[1]}>`;
+    const end = text.indexOf(closing, trailerTag.lastIndex);
+    if (end === -1) return false;
+    position = end + closing.length;
+  }
+  return !text.slice(position).trim();
+}
+
 function stripUserRequestEnvelope(text) {
   const trimmed = String(text ?? "").trim();
-  if (/^<USER_REQUEST>\r?\n/.test(trimmed) && /\r?\n<\/USER_REQUEST>$/.test(trimmed)) {
-    return trimmed.slice("<USER_REQUEST>".length, -"</USER_REQUEST>".length).trim();
+  const opening = requestStart.exec(trimmed);
+  if (!opening) return trimmed;
+  for (const closing of trimmed.matchAll(requestEnd)) {
+    if (isRequestTrailer(trimmed, closing.index + closing[0].length)) {
+      return trimmed.slice(opening[0].length, closing.index).trim();
+    }
   }
   return trimmed;
 }
@@ -81,10 +101,6 @@ function parseTranscriptFile(transcriptPath, { fullPath } = {}) {
   return { exists: true, steps, byteOffset, lineCount: records.length, inode };
 }
 
-function isUserStep(step) {
-  return step.type !== "SYSTEM_MESSAGE" && (step.type === "USER_INPUT" || step.source === "USER_EXPLICIT");
-}
-
 function textContent(value) {
   if (typeof value === "string") return value;
   if (Array.isArray(value)) return value.map(textContent).join("");
@@ -92,14 +108,46 @@ function textContent(value) {
   return "";
 }
 
-function userText(step) {
-  return stripUserRequestEnvelope(textContent(step.content ?? step.text ?? step.input));
+const defaultSidecarSenders = /^prism[-_]antigravity[-_]bridge(?:\/|$)/i;
+const sidecarEnvelope = /(?:^|\r?\n)<SYSTEM_MESSAGE>\r?\n\[Message\]([^\r\n]*?)[ \t]+content=([\s\S]*?)\r?\n<\/SYSTEM_MESSAGE>\s*$/;
+
+function extractSidecarUserMessage(step, { allowedSenders = defaultSidecarSenders } = {}) {
+  if (step?.type !== "SYSTEM_MESSAGE") return "";
+  const match = sidecarEnvelope.exec(textContent(step.content));
+  if (!match) return "";
+  const [, header, body] = match;
+  const sender = /[ \t]sender=(\S+)/.exec(header)?.[1];
+  if (!sender) return "";
+  let allowed;
+  if (allowedSenders instanceof RegExp) {
+    allowed = new RegExp(allowedSenders).test(sender);
+  } else if (Array.isArray(allowedSenders)) {
+    allowed = allowedSenders.includes(sender);
+  } else if (allowedSenders instanceof Set) {
+    allowed = allowedSenders.has(sender);
+  } else if (typeof allowedSenders === "function") {
+    allowed = allowedSenders(sender);
+  }
+  return allowed ? body.trim() : "";
 }
 
-function checkTranscriptVisibility(transcriptPath, marker, options) {
+function userText(step, allowedSenders) {
+  if (step.type === "SYSTEM_MESSAGE") return extractSidecarUserMessage(step, { allowedSenders }) || null;
+  if (step.type === "USER_INPUT" || step.source === "USER_EXPLICIT") {
+    return stripUserRequestEnvelope(textContent(step.content ?? step.text ?? step.input));
+  }
+  return null;
+}
+
+function checkTranscriptVisibility(transcriptPath, marker, { fullPath, sinceMs, allowedSidecarSenders } = {}) {
   if (typeof marker === "string" && marker.length) {
-    const { steps } = parseTranscriptFile(transcriptPath, options);
-    const match = steps.find((step) => isUserStep(step) && userText(step).includes(marker));
+    const { steps } = parseTranscriptFile(transcriptPath, { fullPath });
+    const earliest = Math.floor(sinceMs / 1000) * 1000;
+    const match = steps.findLast((step) => {
+      if (!userText(step, allowedSidecarSenders)?.includes(marker)) return false;
+      const timestamp = Date.parse(stepTime(step) || stepTime(step, true));
+      return !Number.isFinite(sinceMs) || !Number.isFinite(timestamp) || timestamp >= earliest;
+    });
     if (match) return { visible: true, evidence: `${transcriptPath} step_index=${match.step_index}` };
   }
   return { visible: false, evidence: "" };
@@ -186,7 +234,6 @@ function collectProgress(replies, turnId, startedAt, live = false) {
   const steps = [];
   const ordinals = new Map();
   let visible = "";
-  let lastPlannerText;
   for (const [position, reply] of replies.entries()) {
     const status = progressStatus(reply.status, live ? "running" : "completed");
     const createdAt = stepTime(reply) || stepTime(reply, true) || startedAt;
@@ -201,32 +248,32 @@ function collectProgress(replies, turnId, startedAt, live = false) {
       steps.push(step);
     }
     if (reply.type === "PLANNER_RESPONSE") {
-      lastPlannerText = plannerProgress(reply, add);
-      if (lastPlannerText.trim()) visible = lastPlannerText;
+      const content = plannerProgress(reply, add);
+      if (content.trim()) visible = content;
       if (reply.tool_outputs) resultProgress(reply, add);
     } else if (reply.type === "GENERIC") {
       resultProgress(reply, add);
     }
   }
-  return { steps, visible, lastPlannerText };
+  return { steps, visible };
 }
 
-function matchingRun(run, sessionId, turnId, anchor, lastReply) {
+function matchingRun(run, sessionId, turnId, anchor, userPrompt, hasTerminalReply) {
   if (!run) return null;
   const runTurn = run.turn_id ?? run.turnId;
   const runSession = run.session_id ?? run.sessionId;
   if (runTurn != null && runTurn !== turnId) return null;
   if (sessionId != null && runSession != null && runSession !== sessionId) return null;
   const prompt = normalizedPrompt(run.promptText);
-  if (prompt && prompt !== normalizedPrompt(userText(anchor))) return null;
+  if (prompt && prompt !== normalizedPrompt(userPrompt)) return null;
 
-  const anchorTime = stepTime(anchor) || stepTime(anchor, true) || (lastReply && stepTime(lastReply, true));
-  const unfinished = !lastReply || runningSteps.has(String(lastReply.status).toUpperCase());
-  // A submitted user row can precede the ACP timestamp. A finished earlier turn
-  // with the same prompt cannot establish that binding.
-  const runStart = isoTime(run.startedAt);
-  if (runStart && anchorTime && anchorTime < runStart && !(prompt && unfinished)) return null;
-  if (runStart && !anchorTime && !unfinished && runTurn == null) return null;
+  const anchorTime = Date.parse(stepTime(anchor) || stepTime(anchor, true));
+  const runStart = Date.parse(run.startedAt);
+  if (Number.isFinite(runStart)) {
+    // Disk timestamps can be rounded to whole seconds while ACP keeps milliseconds.
+    if (Number.isFinite(anchorTime) && anchorTime + (prompt ? 1000 : 0) < runStart) return null;
+    if (!Number.isFinite(anchorTime) && hasTerminalReply && runTurn == null) return null;
+  }
   return run;
 }
 
@@ -248,34 +295,41 @@ function mergeLiveSteps(steps, run, turnId, startedAt) {
   }
 }
 
-function projectTurn({ index, anchor, replies }, sessionId, activeRun, resolveIdentity) {
-  const native = { turn_id: `turn-${index}`, order_key: String(index).padStart(10, "0") };
-  const prompt = userText(anchor);
-  const { turn_id, order_key, bindSteps } = resolveIdentity?.(native, prompt) ?? native;
+function projectTurn({ native, anchor, prompt, replies }, isLatestTurn, { sessionId, activeRun, resolveIdentity }) {
   const last = replies.at(-1) ?? anchor;
-  const lastStatus = String(last.status ?? "").toUpperCase();
-  const run = matchingRun(activeRun, sessionId, turn_id, anchor, replies.at(-1));
+  const lastActivity = replies.findLast((reply) => reply.type === "PLANNER_RESPONSE" || reply.type === "GENERIC");
+  const hasFinalText = lastActivity?.type === "PLANNER_RESPONSE" && Boolean(textContent(lastActivity.content).trim())
+    && !lastActivity.tool_calls?.length && !lastActivity.tool_outputs?.length && !last.tool_calls?.length;
+  const failure = replies.findLast((reply) => progressStatus(reply.status) === "failed");
+  const hasTerminalReply = Boolean(failure || progressStatus(anchor.status) === "failed"
+    || (hasFinalText && progressStatus(last.status) !== "running"));
+  const matchRun = (run, id = native.turn_id) => matchingRun(run, sessionId, id, anchor, prompt, hasTerminalReply);
+  const identity = resolveIdentity?.(native, prompt, { anchor, isLatestTurn, hasTerminalReply, matchRun }) ?? native;
+  const { turn_id, order_key, bindSteps } = identity;
+  const run = isLatestTurn ? matchRun(identity.activeRun ?? activeRun, turn_id) : null;
   const startedAt = stepTime(anchor) || isoTime(run?.startedAt) || stepTime(replies[0] ?? anchor)
     || stepTime(last, true) || unknownTime;
-  const updatedAt = stepTime(last, true) || stepTime(last) || startedAt;
+  const updatedAt = [startedAt, stepTime(last, true), stepTime(last), isoTime(run?.updatedAt), isoTime(run?.completedAt)].sort().at(-1);
   const messages = [{
     ID: turn_id + ":user", Role: "user", Type: "text", Content: prompt,
     Status: "completed", CreatedAt: startedAt, UpdatedAt: stepTime(anchor, true) || startedAt,
   }];
   const turn = { session_id: sessionId, turn_id, order_key, messages };
   const runStatus = String(run?.status ?? "").toUpperCase();
-  const running = runningSteps.has(lastStatus) || activeStates.has(runStatus);
-  const failed = failedStates.has(lastStatus) || failedStates.has(runStatus);
-  const { steps, visible, lastPlannerText } = collectProgress(replies, turn_id, startedAt);
-  if (!running && !failed && lastPlannerText === undefined && !steps.length) return turn;
+  const failed = Boolean(failure || failedStates.has(runStatus) || progressStatus(anchor.status) === "failed");
+  const running = isLatestTurn && !failed && (activeStates.has(runStatus)
+    || progressStatus(last.status) === "running" || (lastActivity && !hasTerminalReply));
+  if (!running && !failed && !lastActivity && !run) return turn;
 
-  const hasFinal = !running && lastPlannerText?.trim() && steps.at(-1)?.Kind === "assistant_text";
-  const final = hasFinal ? steps.pop() : null;
+  const { steps, visible } = collectProgress(replies, turn_id, startedAt);
+  const final = !running && hasFinalText && steps.at(-1)?.Kind === "assistant_text" ? steps.pop() : null;
+  if (run) mergeLiveSteps(steps, run, turn_id, startedAt);
   bindSteps?.(steps);
-  if (run && running) mergeLiveSteps(steps, run, turn_id, startedAt);
-  const status = running ? "running" : failed ? "failed" : progressStatus(lastStatus, final ? "completed" : "failed");
+  const status = running ? "running" : failed ? "failed" : "completed";
   const progress = { Status: status, StartedAt: startedAt, Steps: steps };
-  let content = run?.preview || run?.currentVisibleText || visible;
+  const preview = run?.preview || run?.currentVisibleText || visible
+    || steps.findLast((step) => step.Kind === "assistant_text")?.Detail || "";
+  let content = preview;
   if (!running) {
     progress.CompletedAt = updatedAt;
     content = formatDurationZh(Date.parse(updatedAt) - Date.parse(startedAt));
@@ -284,25 +338,183 @@ function projectTurn({ index, anchor, replies }, sessionId, activeRun, resolveId
     ID: turn_id + ":progress", Role: "assistant", Type: "progress", Content: content,
     Status: status, CreatedAt: startedAt, UpdatedAt: updatedAt, Progress: progress,
   });
-  if (!running) messages.push({
-    ID: turn_id + ":assistant", Role: "assistant", Type: "text", Content: final?.Detail ?? "",
+  const error = run?.error ?? failure?.error ?? anchor.error;
+  const answer = final?.Detail || (failed && textContent(error?.message ?? error).trim())
+    || (!running && runStatus === "COMPLETED" && preview.trim() && preview);
+  if (!running && answer) messages.push({
+    ID: turn_id + ":assistant", Role: "assistant", Type: "text", Content: answer,
     Status: status, CreatedAt: final?.CreatedAt ?? updatedAt, UpdatedAt: updatedAt,
   });
   return turn;
 }
 
-function buildTurnsFromSteps(steps, { sessionId, activeRun, resolveIdentity } = {}) {
-  // Writers can append a later version of a step or rewrite the file in place.
-  const byIndex = new Map();
-  for (const [position, step] of steps.entries()) {
-    if (step && step.type !== "SYSTEM_MESSAGE") byIndex.set(Number(step.step_index ?? position), step);
-  }
+function groupTurns(steps, allowedSidecarSenders) {
   const groups = [];
-  for (const [index, step] of [...byIndex].sort(([a], [b]) => a - b)) {
-    if (isUserStep(step)) groups.push({ index: step.step_index ?? index, anchor: step, replies: [] });
-    else if (groups.length) groups.at(-1).replies.push(step);
+  const occurrences = new Map();
+  let orderBase = "";
+  let orderCollision = 0;
+  for (const [position, step] of steps.entries()) {
+    if (!step) continue;
+    const prompt = userText(step, allowedSidecarSenders);
+    const current = groups.at(-1);
+    if (prompt === null) {
+      if (current && step.type !== "SYSTEM_MESSAGE") {
+        const slot = step.step_index == null ? Symbol() : String(step.step_index);
+        let owner = current;
+        // Writers can append a correction below the newest anchor. A wrapped
+        // or overlapping turn always owns its own reply slots.
+        if (!orderCollision && step.step_index < Number(current.index) && !current.replies.has(slot)) {
+          owner = groups.findLast((group) => group.replies.has(slot)) ?? current;
+        }
+        owner.replies.set(slot, step);
+      }
+      continue;
+    }
+
+    const index = step.step_index ?? position;
+    const numericIndex = Number(index);
+    if (current && String(index) === String(current.index)
+      && (step.created_at || "") === (current.anchor.created_at || "")
+      && normalizedPrompt(prompt) === normalizedPrompt(current.prompt)) {
+      current.anchor = step;
+      current.prompt = prompt;
+      continue;
+    }
+
+    const key = Number.isFinite(numericIndex) ? numericIndex : index;
+    const count = (occurrences.get(key) ?? 0) + 1;
+    occurrences.set(key, count);
+    const turn_id = count > 1 || (current && numericIndex <= Number(current.index)) ? `turn-${index}-occ-${count}` : `turn-${index}`;
+    const nativeOrder = String(index).padStart(10, "0");
+    if (nativeOrder > orderBase) {
+      orderBase = nativeOrder;
+      orderCollision = 0;
+    } else {
+      orderCollision++;
+    }
+    const order_key = orderCollision ? `${orderBase}:c${String(orderCollision).padStart(10, "0")}` : orderBase;
+    groups.push({ index, native: { turn_id, order_key }, anchor: step, prompt, replies: new Map() });
   }
-  return groups.map((group, i) => projectTurn(group, sessionId, i === groups.length - 1 ? activeRun : null, resolveIdentity));
+  return groups;
+}
+
+const serializedBytes = (value) => Buffer.byteLength(JSON.stringify(value), "utf8");
+const truncationSuffix = "… [truncated]";
+
+function truncateText(text, maxBytes) {
+  if (serializedBytes(text) <= maxBytes) return text;
+  if (serializedBytes(truncationSuffix) > maxBytes) return "";
+  let low = 0;
+  let high = text.length;
+  let result = truncationSuffix;
+  while (low < high) {
+    const middle = Math.ceil((low + high) / 2);
+    const end = /[\uD800-\uDBFF]/.test(text[middle - 1]) && /[\uDC00-\uDFFF]/.test(text[middle]) ? middle - 1 : middle;
+    const candidate = text.slice(0, end) + truncationSuffix;
+    if (serializedBytes(candidate) <= maxBytes) {
+      result = candidate;
+      low = middle;
+    } else {
+      high = middle - 1;
+    }
+  }
+  return result;
+}
+
+function boundTurn(turn, maxProgressSteps, maxTurnBytes) {
+  const progressMessage = turn.messages.find((message) => message.Progress);
+  const progress = progressMessage?.Progress;
+  const original = progress?.Steps ?? [];
+  const stepCount = original.length;
+  const omittedStep = (count) => ({
+    ID: `${turn.turn_id}:earlier-steps-omitted`, Kind: "status", Title: "Earlier steps omitted",
+    Detail: `Omitted ${count} earlier steps`, Status: "completed", CreatedAt: progress.StartedAt,
+  });
+  let omitted = stepCount > maxProgressSteps ? stepCount - (maxProgressSteps - 1) : 0;
+  if (omitted) progress.Steps = [omittedStep(omitted), ...original.slice(omitted)];
+  let excess = serializedBytes(turn) - maxTurnBytes;
+  if (excess <= 0) return turn;
+
+  if (stepCount) {
+    // Keep the newest activity when the full tail exceeds the byte budget.
+    const steps = progress.Steps;
+    while (excess > 0 && stepCount - omitted > 1) {
+      const [removed] = steps.splice(omitted ? 1 : 0, 1);
+      excess -= serializedBytes(removed) + 1;
+      const notice = omittedStep(omitted + 1);
+      if (omitted) {
+        excess += serializedBytes(notice) - serializedBytes(steps[0]);
+        steps[0] = notice;
+      } else {
+        excess += serializedBytes(notice) + 1;
+        steps.unshift(notice);
+      }
+      omitted++;
+    }
+    const latest = omitted < stepCount ? steps.at(-1) : null;
+    if (excess > 0 && latest) {
+      const bytes = serializedBytes(latest.Detail);
+      latest.Detail = truncateText(latest.Detail, bytes - excess);
+      excess += serializedBytes(latest.Detail) - bytes;
+    }
+  }
+
+  if (excess > 0 && progressMessage) {
+    const bytes = serializedBytes(progressMessage.Content);
+    progressMessage.Content = truncateText(progressMessage.Content, bytes - excess);
+    excess += serializedBytes(progressMessage.Content) - bytes;
+  }
+  if (excess > 0) {
+    const primary = turn.messages.filter((message) => message !== progressMessage);
+    const sizes = primary.map((message) => serializedBytes(message.Content));
+    let available = sizes.reduce((sum, bytes) => sum + bytes, 0) - excess;
+    if (available < primary.length * serializedBytes(truncationSuffix) && progress?.Steps.length) {
+      available += serializedBytes(progress.Steps) - 2;
+      progress.Steps = [];
+    }
+    // Split the remaining space when both messages are long, and let either
+    // message use the space the other one does not need.
+    for (const [i, message] of primary.entries()) {
+      const other = sizes[1 - i] ?? 0;
+      const budget = Math.max(Math.floor(available / primary.length), available - other);
+      message.Content = truncateText(message.Content, budget);
+    }
+    const assistant = turn.messages.at(-1);
+    if (assistant.Role === "assistant" && assistant.Type === "text" && !assistant.Content.trim()) turn.messages.pop();
+  }
+  if (serializedBytes(turn) > maxTurnBytes) throw new RangeError("maxTurnBytes is too small for turn metadata");
+  return turn;
+}
+
+function buildTurnsFromSteps(steps, options = {}) {
+  const { allowedSidecarSenders, maxProgressSteps = 60, maxTurnBytes = 512 * 1024 } = options;
+  const groups = groupTurns(steps, allowedSidecarSenders);
+  return groups.map((group, i) => {
+    const replies = [...group.replies.values()];
+    const turn = projectTurn({ ...group, replies }, i === groups.length - 1, options);
+    return boundTurn(turn, Math.max(1, Math.trunc(maxProgressSteps)), maxTurnBytes);
+  });
+}
+
+function deriveLatestTurnState(turns) {
+  if (!Array.isArray(turns) || !turns.length) return null;
+  const { turn_id, messages } = turns.at(-1);
+  const user = messages.find((message) => message.Role === "user");
+  const progress = messages.find((message) => message.Progress);
+  const answer = messages.findLast((message) => message.Role === "assistant" && message.Type === "text");
+  const status = progress?.Progress.Status ?? answer?.Status ?? "idle";
+  const steps = progress?.Progress.Steps ?? [];
+  const detail = steps.findLast((step) => step.Kind === "assistant_text" && step.Detail.trim())?.Detail;
+  const recent = steps.at(-1);
+  const preview = [answer?.Content, status === "running" && progress?.Content, detail, user?.Content,
+    recent?.Detail, recent?.Title, progress?.Content]
+    .find((value) => typeof value === "string" && value.trim()) ?? "";
+  const summary = progress?.Content?.trim() || preview;
+  return {
+    turn_id, status, started_at: progress?.Progress.StartedAt ?? user?.CreatedAt ?? "",
+    updated_at: progress?.UpdatedAt ?? answer?.UpdatedAt ?? user?.UpdatedAt ?? "",
+    completed_at: progress?.Progress.CompletedAt ?? "", preview, summary, step_count: steps.length,
+  };
 }
 
 const replayChunks = new Map([
@@ -356,9 +568,11 @@ function mapAcpReplayToTurns(replayEvents, { sessionId } = {}) {
 
 module.exports = {
   stripUserRequestEnvelope,
+  extractSidecarUserMessage,
   normalizedPrompt,
   parseTranscriptFile,
   buildTurnsFromSteps,
+  deriveLatestTurnState,
   mapAcpReplayToTurns,
   checkTranscriptVisibility,
 };
