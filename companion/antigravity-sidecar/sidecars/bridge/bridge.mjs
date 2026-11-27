@@ -54,13 +54,16 @@ function textParam(value, name) {
   return value;
 }
 
-export async function createBridgeServer({
-  socketPath, tokenPath, projectId = "", senderId = DEFAULT_SENDER_ID,
+export function createBridgeHandler({
+  tokenPath, projectId = "", senderId = DEFAULT_SENDER_ID,
   execAgentApi = (args) => exec("agentapi", args, { timeout: 30_000, maxBuffer: 4 * 1024 * 1024 }),
 }) {
   const token = randomBytes(32).toString("hex");
   const tokenBytes = Buffer.from(token);
   const sockets = new Set();
+  let closed = false;
+  mkdirSync(dirname(tokenPath), { recursive: true, mode: 0o700 });
+  writeToken(tokenPath, token);
 
   async function run(args) {
     const result = await execAgentApi(args);
@@ -105,11 +108,12 @@ export async function createBridgeServer({
     }
   }
 
-  const server = createServer((socket) => {
+  function handleConnection(socket) {
+    if (closed) return socket.destroy();
     sockets.add(socket);
     socket.on("close", () => sockets.delete(socket));
     socket.on("error", () => socket.destroy());
-    socket.setTimeout(30_000, () => socket.destroy());
+    if (typeof socket.setTimeout === "function") socket.setTimeout(30_000, () => socket.destroy());
     socket.setEncoding("utf8");
     let buffer = "";
     socket.on("data", (chunk) => {
@@ -135,39 +139,53 @@ export async function createBridgeServer({
       }
       if (!socket.destroyed) socket.write(JSON.stringify({ id, ...response }) + "\n");
     }
-  });
+  }
 
-  let closing;
   function close() {
-    if (!closing) {
-      closing = new Promise((resolve, reject) => {
-        for (const socket of sockets) socket.destroy();
-        // Node removes the bound Unix socket when it closes the listener.
-        server.close((error) => error ? reject(error) : resolve());
-      });
-    }
-    return closing;
-  }
-
-  mkdirSync(dirname(socketPath), { recursive: true, mode: 0o700 });
-  mkdirSync(dirname(tokenPath), { recursive: true, mode: 0o700 });
-  await removeStaleSocket(socketPath);
-  server.listen(socketPath);
-  await once(server, "listening");
-  try {
-    chmodSync(socketPath, 0o600);
-    writeToken(tokenPath, token);
-  } catch (error) {
-    await close();
-    throw error;
-  }
-  server.once("close", () => {
+    if (closed) return;
+    closed = true;
+    for (const socket of sockets) socket.destroy();
     try {
       if (readFileSync(tokenPath, "utf8").trim() === token) removeFile(tokenPath);
     } catch (error) {
       if (error.code !== "ENOENT") throw error;
     }
-  });
+  }
+  return { handleConnection, close };
+}
+
+export async function createBridgeServer({ socketPath, ...handlerOptions }) {
+  mkdirSync(dirname(socketPath), { recursive: true, mode: 0o700 });
+  await removeStaleSocket(socketPath);
+  const server = createServer();
+  server.listen(socketPath);
+  await once(server, "listening");
+
+  let handler;
+  let closing;
+  async function shutdown() {
+    try {
+      handler?.close();
+    } finally {
+      // Node removes the bound Unix socket when it closes the listener.
+      await new Promise((resolve, reject) => {
+        server.close((error) => error ? reject(error) : resolve());
+      });
+    }
+  }
+  function close() {
+    return closing ??= shutdown();
+  }
+
+  try {
+    chmodSync(socketPath, 0o600);
+    handler = createBridgeHandler(handlerOptions);
+  } catch (error) {
+    await close();
+    throw error;
+  }
+  server.on("connection", handler.handleConnection);
+  server.once("close", handler.close);
   return { server, close };
 }
 

@@ -7,7 +7,7 @@ const { SIDECAR_SENDER_ID } = require("./contracts");
 
 const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
 
-function createSidecarBridge({ socketPath, tokenPath, timeoutMs = 5000 }) {
+function createSidecarBridge({ socketPath, tokenPath, timeoutMs = 5000, connect = createConnection }) {
   async function request(method, params = {}) {
     let signal;
     try {
@@ -17,7 +17,7 @@ function createSidecarBridge({ socketPath, tokenPath, timeoutMs = 5000 }) {
 
       const id = randomUUID();
       return await new Promise((resolve, reject) => {
-        const socket = createConnection({ path: socketPath, signal });
+        const socket = connect({ path: socketPath, signal });
         function finish(error, response) {
           socket.destroy();
           if (error) reject(error);

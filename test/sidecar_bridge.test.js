@@ -7,14 +7,14 @@ const { createConnection } = require("node:net");
 const { tmpdir } = require("node:os");
 const { join, relative } = require("node:path");
 const { createInterface } = require("node:readline");
+const { addAbortSignal, duplexPair } = require("node:stream");
 const test = require("node:test");
 const { SIDECAR_PLUGIN_ID, SIDECAR_SENDER_ID } = require("../src/contracts");
 const { createSidecarBridge } = require("../src/sidecar_bridge");
 const plugin = require("../companion/antigravity-sidecar/plugin.json");
 const sidecar = require("../companion/antigravity-sidecar/sidecars/bridge/sidecar.json");
 
-async function request(socketPath, message) {
-  const socket = createConnection(socketPath);
+async function request(socket, message) {
   const reader = createInterface({ input: socket });
   try {
     await once(socket, "connect");
@@ -36,13 +36,13 @@ test("the Companion manifest names the exported Sidecar and runs the Node entry 
   assert.equal(sidecar.restart_policy, "always");
 });
 
-test("Sidecar serves authenticated agentapi calls over a private Unix socket", { timeout: 5000 }, async (t) => {
+function bridgeFixture(t) {
   const dir = fs.mkdtempSync(join(tmpdir(), "ps-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const absoluteSocket = join(dir, "private", "s");
   const relativeSocket = relative(process.cwd(), absoluteSocket);
   const socketPath = relativeSocket.length < absoluteSocket.length ? relativeSocket : absoluteSocket;
   const tokenPath = join(dir, "private", "token");
-  const { createBridgeServer } = await import("../companion/antigravity-sidecar/sidecars/bridge/bridge.mjs");
   const calls = [];
   const newResponse = { response: { newConversation: { conversationId: "created" } } };
   const execAgentApi = async (args) => {
@@ -59,29 +59,27 @@ test("Sidecar serves authenticated agentapi calls over a private Unix socket", {
     if (args.at(-1) === "hung") return new Promise(() => {});
     return JSON.stringify({ response: { sendMessage: { accepted: true } } });
   };
-  let bridge;
-  t.after(async () => {
-    try {
-      await bridge?.close();
-    } finally {
-      fs.rmSync(dir, { recursive: true, force: true });
-    }
-  });
-  bridge = await createBridgeServer({ socketPath, tokenPath, execAgentApi, projectId: "demo", senderId: "demo/bridge" });
+  return {
+    options: { socketPath, tokenPath, execAgentApi, projectId: "demo", senderId: "demo/bridge" },
+    tokenDir: join(dir, "private"), calls, newResponse,
+  };
+}
+
+async function assertProtocol(fixture, connect = createConnection) {
+  const { options: { socketPath, tokenPath }, tokenDir, calls, newResponse } = fixture;
   const token = fs.readFileSync(tokenPath, "utf8").trim();
   assert.match(token, /^[0-9a-f]{64}$/);
-  for (const file of [socketPath, tokenPath]) assert.equal(fs.statSync(file).mode & 0o777, 0o600);
-  assert.equal(fs.statSync(join(dir, "private")).mode & 0o777, 0o700);
-  const client = createSidecarBridge({ socketPath, tokenPath });
+  assert.equal(fs.statSync(tokenPath).mode & 0o777, 0o600);
+  assert.equal(fs.statSync(tokenDir).mode & 0o777, 0o700);
+  const options = { socketPath, tokenPath, connect };
+  const client = createSidecarBridge(options);
   assert.deepEqual(await client.probe(), { available: true, projectId: "demo", senderId: "demo/bridge", pid: process.pid });
-  await assert.rejects(createBridgeServer({ socketPath, tokenPath }), /already running/);
-  assert.equal(fs.readFileSync(tokenPath, "utf8").trim(), token);
-  assert.deepEqual(await request(socketPath, {
+  assert.deepEqual(await request(connect({ path: socketPath }), {
     id: 1, token: token.replace(/./, token[0] === "a" ? "b" : "a"), method: "get_metadata", params: { conversation_id: "desktop" },
   }), { id: 1, ok: false, code: "unauthorized", error: "invalid token" });
   assert.deepEqual(calls, []);
 
-  assert.deepEqual(await request(socketPath, { id: 2, token, method: "get_metadata", params: { conversation_id: "desktop" } }),
+  assert.deepEqual(await request(connect({ path: socketPath }), { id: 2, token, method: "get_metadata", params: { conversation_id: "desktop" } }),
     { id: 2, ok: true, metadata: { title: "Desktop" } });
   const text = 'One argument with "$shell"\nand a newline';
   assert.deepEqual(await client.sendMessage({ sessionId: "desktop", text }), {
@@ -104,14 +102,86 @@ test("Sidecar serves authenticated agentapi calls over a private Unix socket", {
     ["new-conversation", "--model=test-model", "--title=New chat", text],
   ]);
 
-  const fastClient = createSidecarBridge({ socketPath, tokenPath, timeoutMs: 50 });
-  assert.equal((await fastClient.sendMessage({ sessionId: "desktop", text: "hung" })).code, "timeout");
-  await bridge.close();
-  assert.equal(fs.existsSync(socketPath), false);
+  const fastClient = createSidecarBridge({ ...options, timeoutMs: 50 });
+  // AbortSignal.timeout is unref'd and the in-memory streams do not keep Node alive.
+  const keepAlive = setTimeout(() => {}, 1000);
+  try {
+    const timedOut = await fastClient.sendMessage({ sessionId: "desktop", text: "hung" });
+    assert.equal(timedOut.code, "timeout");
+    assert.equal(timedOut.fallbackToAcp, true);
+  } finally {
+    clearTimeout(keepAlive);
+  }
+  return { client, token };
+}
+
+async function assertOffline({ client, token }, tokenPath) {
   assert.equal(fs.existsSync(tokenPath), false);
   assert.equal((await client.probe()).available, false);
-  fs.writeFileSync(tokenPath, token);
-  const offline = await client.sendMessage({ sessionId: "desktop", text });
+  fs.writeFileSync(tokenPath, token, { mode: 0o600 });
+  const offline = await client.sendMessage({ sessionId: "desktop", text: "Sidecar is offline" });
   assert.equal(offline.code, "ENOENT");
   assert.equal(offline.fallbackToAcp, true);
+}
+
+test("Sidecar handler and client exchange authenticated NDJSON over paired Duplex streams", { timeout: 5000 }, async (t) => {
+  const fixture = bridgeFixture(t);
+  const { socketPath, tokenPath } = fixture.options;
+  const { createBridgeHandler } = await import("../companion/antigravity-sidecar/sidecars/bridge/bridge.mjs");
+  const handler = createBridgeHandler(fixture.options);
+  let listening = true;
+  let accepted;
+  function connect({ path, signal }) {
+    assert.equal(path, socketPath);
+    if (!listening) throw Object.assign(new Error("Sidecar is offline"), { code: "ENOENT" });
+    const [client, server] = duplexPair();
+    if (signal) addAbortSignal(signal, client);
+    accepted = server;
+    handler.handleConnection(server);
+    queueMicrotask(() => client.emit("connect"));
+    return client;
+  }
+
+  try {
+    const protocol = await assertProtocol(fixture, connect);
+    const idle = connect({ path: socketPath });
+    try {
+      const closed = once(accepted, "close");
+      listening = false;
+      handler.close();
+      await closed;
+    } finally {
+      idle.destroy();
+    }
+    await assertOffline(protocol, tokenPath);
+  } finally {
+    handler.close();
+  }
+});
+
+test("Sidecar serves authenticated agentapi calls over a private Unix socket", { timeout: 5000 }, async (t) => {
+  const fixture = bridgeFixture(t);
+  const { socketPath, tokenPath } = fixture.options;
+  const { createBridgeServer } = await import("../companion/antigravity-sidecar/sidecars/bridge/bridge.mjs");
+  let bridge;
+  try {
+    bridge = await createBridgeServer(fixture.options);
+  } catch (error) {
+    if (error.code !== "EPERM" || error.syscall !== "listen") throw error;
+    t.skip("Sandbox denied Unix socket listen with EPERM");
+    return;
+  }
+
+  let protocol;
+  try {
+    assert.equal(fs.statSync(socketPath).mode & 0o777, 0o600);
+    const token = fs.readFileSync(tokenPath, "utf8");
+    await assert.rejects(createBridgeServer({ socketPath, tokenPath }), /already running/);
+    assert.equal(fs.readFileSync(tokenPath, "utf8"), token);
+    protocol = await assertProtocol(fixture);
+  } finally {
+    await bridge.close();
+  }
+  assert.equal(fs.existsSync(socketPath), false);
+  await assertOffline(protocol, tokenPath);
 });

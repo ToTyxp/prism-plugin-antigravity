@@ -408,7 +408,24 @@ test("plugin-wide stdio watch publishes only main sessions with native targets",
   await bridge.close();
 });
 
-test("stdio send routes through the configured Sidecar and falls back for mismatched or offline Desktop", { timeout: timeoutMs }, async (t) => {
+test("stdio rejects attachments and sends through ACP when the Sidecar is offline", { timeout: timeoutMs }, async (t) => {
+  const f = fixture(t);
+  f.env.PRISM_ANTIGRAVITY_SIDECAR_SOCKET = path.join(f.dir, "offline.sock");
+  f.env.PRISM_ANTIGRAVITY_SIDECAR_TOKEN_FILE = path.join(f.dir, "offline.token");
+  const bridge = startBridge(f);
+  const { rpc } = bridge;
+  await assert.rejects(rpc("startSessionWithMessage", {
+    message: { ...message("attachments", "file"), attachments: [{ name: "file.png" }] },
+  }), /attachments_unsupported/);
+  assert.deepEqual(f.audit(), []);
+  const offline = await rpc("send", { session: desktop, message: message("offline", "Desktop is offline") });
+  assert.equal(offline.accepted && offline.visible, true);
+  assert.equal(offline.detail, "submitted to Antigravity ACP");
+  assert.equal(f.audit().filter((entry) => entry.method === "session/prompt").length, 1);
+  await bridge.close();
+});
+
+test("stdio send routes through the Sidecar Unix socket and falls back on project mismatch", { timeout: timeoutMs }, async (t) => {
   const f = fixture(t);
   const absoluteSocket = path.join(f.dir, "s");
   const relativeSocket = path.relative(root, absoluteSocket);
@@ -417,21 +434,25 @@ test("stdio send routes through the configured Sidecar and falls back for mismat
   f.env.PRISM_ANTIGRAVITY_SIDECAR_SOCKET = socketPath;
   f.env.PRISM_ANTIGRAVITY_SIDECAR_TOKEN_FILE = tokenPath;
   const { createBridgeServer } = await import("../companion/antigravity-sidecar/sidecars/bridge/bridge.mjs");
-  const sidecar = await createBridgeServer({
-    socketPath, tokenPath,
-    async execAgentApi(args) {
-      if (args.at(-1) === "wrong project") throw new Error("PermissionDenied: project_id mismatch");
-      assert.deepEqual(args, ["send-message", "--title=Prism", "desktop", "from sidecar"]);
-      f.append(userStep(4, "from sidecar"), planner(5, "Done"));
-      return JSON.stringify({ response: { sendMessage: { accepted: true } } });
-    },
-  });
+  let sidecar;
+  try {
+    sidecar = await createBridgeServer({
+      socketPath, tokenPath,
+      async execAgentApi(args) {
+        if (args.at(-1) === "wrong project") throw new Error("PermissionDenied: project_id mismatch");
+        assert.deepEqual(args, ["send-message", "--title=Prism", "desktop", "from sidecar"]);
+        f.append(userStep(4, "from sidecar"), planner(5, "Done"));
+        return JSON.stringify({ response: { sendMessage: { accepted: true } } });
+      },
+    });
+  } catch (error) {
+    if (error.code !== "EPERM" || error.syscall !== "listen") throw error;
+    t.skip("Sandbox denied Unix socket listen with EPERM");
+    return;
+  }
   f.cleanup.push(sidecar.close);
   const bridge = startBridge(f);
   const { rpc } = bridge;
-  await assert.rejects(rpc("startSessionWithMessage", {
-    message: { ...message("attachments", "file"), attachments: [{ name: "file.png" }] },
-  }), /attachments_unsupported/);
   const delivered = await rpc("send", { session: desktop, message: message("sidecar", "from sidecar") });
   assert.equal(delivered.accepted && delivered.visible, true);
   assert.equal(delivered.detail, "submitted via Antigravity Sidecar (agentapi)");
@@ -439,11 +460,9 @@ test("stdio send routes through the configured Sidecar and falls back for mismat
   assert.match((await rpc("verifyVisibility", { session: desktop, marker: "from sidecar" })).evidence, /step_index=4/);
   assert.deepEqual(f.audit(), []);
   const mismatch = await rpc("send", { session: desktop, message: message("mismatch", "wrong project") });
+  assert.equal(mismatch.accepted && mismatch.visible, true);
   assert.equal(mismatch.detail, "submitted to Antigravity ACP");
-  await sidecar.close();
-  const offline = await rpc("send", { session: desktop, message: message("offline", "Desktop is offline") });
-  assert.equal(offline.detail, "submitted to Antigravity ACP");
-  assert.equal(f.audit().filter((entry) => entry.method === "session/prompt").length, 2);
+  assert.equal(f.audit().filter((entry) => entry.method === "session/prompt").length, 1);
   await bridge.close();
 });
 
