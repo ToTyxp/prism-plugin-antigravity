@@ -1018,3 +1018,19 @@ test("abort and watcher close settle pending reads, including an unresolved repl
   watcher.close();
   assert.equal((await reading).done, true);
 });
+
+test("an intermediate tool ERROR recovered by a final DONE planner response marks the turn completed", () => {
+  const turns = buildTurnsFromSteps([
+    user(10, "check status", "2026-11-27T09:37:15Z"),
+    { step_index: 11, type: "PLANNER_RESPONSE", status: "DONE", created_at: "2026-11-27T09:37:16Z", tool_calls: [{ id: "c1", name: "run_command", args: {} }] },
+    { step_index: 12, type: "GENERIC", status: "ERROR", created_at: "2026-11-27T09:37:17Z", call_id: "c1", output: "hook error" },
+    planner(13, "Recovered and answered.", "DONE", "2026-11-27T09:37:20Z"),
+  ], { sessionId: "s" });
+  assert.equal(turns.length, 1);
+  const [, progress, assistant] = turns[0].messages;
+  assert.equal(progress.Status, "completed");
+  assert.equal(progress.Progress.Status, "completed");
+  assert.equal(assistant.Status, "completed");
+  assert.equal(assistant.Content, "Recovered and answered.");
+  assert.equal(deriveLatestTurnState(turns).status, "completed");
+});

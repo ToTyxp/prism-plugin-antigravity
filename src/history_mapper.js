@@ -311,7 +311,10 @@ function projectTurn({ native, anchor, prompt, replies }, isLatestTurn, { sessio
   const lastActivity = replies.findLast((reply) => reply.type === "PLANNER_RESPONSE" || reply.type === "GENERIC");
   const hasFinalText = lastActivity?.type === "PLANNER_RESPONSE" && Boolean(textContent(lastActivity.content).trim())
     && !lastActivity.tool_calls?.length && !lastActivity.tool_outputs?.length && !last.tool_calls?.length;
-  const failure = replies.findLast((reply) => progressStatus(reply.status) === "failed");
+  const lastFailure = progressStatus(last.status) === "failed"
+    ? last
+    : (progressStatus(lastActivity?.status) === "failed" ? lastActivity : null);
+  const failure = hasFinalText && progressStatus(last.status) !== "failed" ? null : lastFailure;
   const hasTerminalReply = Boolean(failure || progressStatus(anchor.status) === "failed"
     || (hasFinalText && progressStatus(last.status) !== "running"));
   const matchRun = (run, id = native.turn_id) => matchingRun(run, sessionId, id, anchor, prompt, hasTerminalReply);

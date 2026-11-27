@@ -4,11 +4,13 @@ Connect a Prism Hub conversation on mobile or glasses to Antigravity Desktop. Th
 
 ## 工作原理 · Architecture
 
-Hub 通过标准输入输出向 `index.js` 发送逐行 JSON。适配器启动 `agy acp --stdio --gemini-dir .gemini --app-data-dir antigravity`，通过 ACP 列出会话、发送文本、处理权限请求和中断运行。草稿保留两分钟，发送首条消息时才创建原生会话。
+Hub 通过标准输入输出向 `index.js` 发送逐行 JSON。适配器启动 `agy acp --stdio --gemini-dir .gemini --app-data-dir antigravity`，以 `agy acp session/list` 作为主会话目录真理源（自动过滤旁支会话），并开启 `can_plugin_wide_watch: true` 监听目录变更自动向 Hub 推送 `desktop.session.directory.reconciled`。
 
-提交提示后，Hub 先收到回执，再通过 `waitForRun` 等待最终结果。相同的 `prism_message_id` 可以重取已保存的回执。可见性证据优先来自 transcript。文件尚未写入时，证据会注明 ACP 已接收提交。订阅建立时会重放当前审批，审批结束后会发送含 `approval: null` 的会话快照。
+在 Antigravity 桌面端启用随仓附带的 Companion Sidecar（`companion/antigravity-sidecar/`）后，已有会话的文本发送优先经本机私有 Unix Socket 转发给 Antigravity 官方 `agentapi send-message`，直接送入运行中的桌面端内存会话实现热刷新与零 `step_index` 冲突；桌面端离线或跨项目时自动回退至 `agy acp`。
 
-桌面端反向同步读取 `~/.gemini/antigravity/brain/<sessionId>/.system_generated/logs/transcript.jsonl`。插件按完整行生成对话轮次，截断字段从同目录的 `transcript_full.jsonl` 补全。实时历史先返回最近一页和 `page_end`，随后追加新轮次或替换已变化的轮次。初次读取时若文件尚不存在，插件通过 ACP 的 `session/load` 获取回放。
+提交提示后，Hub 先收到回执，再通过 `waitForRun` 等待最终结果。相同的 `prism_message_id` 可以重取已保存的回执。可见性证据优先来自 transcript。订阅建立时会重放当前审批，并对桌面状态快照做语义去重。
+
+桌面端反向同步读取 `~/.gemini/antigravity/brain/<sessionId>/.system_generated/logs/transcript.jsonl`。插件按完整行生成对话轮次，截断字段从同目录的 `transcript_full.jsonl` 补全，自动剥离 `<USER_REQUEST>`/`<ADDITIONAL_METADATA>` 封套、识别 Companion Sidecar 投递的用户消息、防止 `step_index` 撞号覆盖并控制单轮步骤与字节预算。实时历史先返回最近一页和 `page_end`，随后追加新轮次或替换已变化的轮次。初次读取时若文件尚不存在，插件通过 ACP 的 `session/load` 获取回放。
 
 ## 本地安装 · Local installation
 
