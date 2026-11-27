@@ -37,7 +37,7 @@ function buildCapability({ available, unavailableReason = "" }) {
     CanPluginWideWatch: true,
     CanWaitRun: true,
     CanReadStatus: true,
-    CanControlSession: false,
+    CanControlSession: true,
     CanOpenManagedTerminal: false,
     IntegrationMode: INTEGRATION_MODE,
     VisibilitySurface: VISIBILITY_SURFACE,

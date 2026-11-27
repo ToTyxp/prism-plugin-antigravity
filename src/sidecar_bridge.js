@@ -57,7 +57,13 @@ function createSidecarBridge({ socketPath, tokenPath, timeoutMs = 5000, connect 
     async probe() {
       const result = await request("health");
       return result.ok
-        ? { available: true, projectId: result.project_id, senderId: result.sender_id, pid: result.pid }
+        ? {
+            available: true,
+            projectId: result.project_id,
+            ...(result.workspace_cwd ? { workspaceCwd: result.workspace_cwd } : {}),
+            senderId: result.sender_id,
+            pid: result.pid,
+          }
         : { available: false, reason: result.error };
     },
     async sendMessage({ sessionId, text, title = "Prism" }) {

@@ -55,7 +55,7 @@ function textParam(value, name) {
 }
 
 export function createBridgeHandler({
-  tokenPath, projectId = "", senderId = DEFAULT_SENDER_ID,
+  tokenPath, projectId = "", workspaceCwd = "", senderId = DEFAULT_SENDER_ID,
   execAgentApi = (args) => exec("agentapi", args, { timeout: 30_000, maxBuffer: 4 * 1024 * 1024 }),
 }) {
   const token = randomBytes(32).toString("hex");
@@ -77,7 +77,7 @@ export function createBridgeHandler({
         !timingSafeEqual(Buffer.from(supplied), tokenBytes)) {
       return { ok: false, code: "unauthorized", error: "invalid token" };
     }
-    if (method === "health") return { ok: true, pid: process.pid, project_id: projectId, sender_id: senderId };
+    if (method === "health") return { ok: true, pid: process.pid, project_id: projectId, workspace_cwd: workspaceCwd, sender_id: senderId };
     try {
       if (method === "get_metadata") {
         const parsed = await run(["get-conversation-metadata", textParam(params.conversation_id, "conversation_id")]);
@@ -200,6 +200,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     socketPath: env.PRISM_ANTIGRAVITY_SIDECAR_SOCKET?.trim() || join(stateDir, "antigravity-sidecar.sock"),
     tokenPath: env.PRISM_ANTIGRAVITY_SIDECAR_TOKEN_FILE?.trim() || join(stateDir, "antigravity-sidecar.token"),
     projectId: env.ANTIGRAVITY_PROJECT_ID,
+    workspaceCwd: env.PRISM_ANTIGRAVITY_SIDECAR_CWD?.trim() || "",
   });
   process.once("SIGINT", close);
   process.once("SIGTERM", close);

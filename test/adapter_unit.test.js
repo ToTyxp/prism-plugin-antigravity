@@ -190,6 +190,7 @@ if (require.main === module) {
     const otherStream = adapter.subscribe(other, controller.signal);
     assert.equal((await otherStream.next()).value.Payload.detail_snapshot.approval, null);
     const nextOther = otherStream.next();
+    f.append(planner(3, "Finished"));
     const receipt = await adapter.send(session, { PrismMessageID: "direct", Text: "approval unbound" });
     const sessions = await adapter.listSessions(); // ACP processes this after issuing its permission request.
     const detail = adapter.readDetail(session);
@@ -231,7 +232,9 @@ if (require.main === module) {
     assert.equal(Object.hasOwn(detail, "conversation_id"), false);
     assert.equal(detail.run.status, "running");
     assert.equal(detail.run.interruptible, false);
-    assert.equal(detail.primary_action, "send");
+    assert.equal(detail.run.can_queue, true);
+    assert.equal(detail.primary_action, "queue");
+    assert.equal(detail.queue, null);
     assert.equal(detail.updated_at, Date.parse(updatedAt));
     assert.equal(adapter.readStatus(session).status, "running");
 
@@ -252,6 +255,7 @@ if (require.main === module) {
 
   test("Sidecar sends are deduplicated, tracked from fresh transcript rows and fall back to ACP", { timeout: timeoutMs }, async (t) => {
     const f = fixture(t);
+    f.append(planner(3, "Finished"));
     const sidecarBridge = {
       async sendMessage({ sessionId, text, title }) {
         assert.deepEqual({ sessionId, title }, { sessionId: "desktop", title: "Prism" });
@@ -272,7 +276,8 @@ if (require.main === module) {
     assert.match(adapter.verifyVisibility(session, "latest").Evidence, /Sidecar accepted/);
     assert.equal(adapter.readStatus(session).status, "running");
     assert.equal(adapter.readStatus(session).interruptible, false);
-    assert.equal(adapter.readDetail(session).primary_action, "send");
+    assert.equal(adapter.readDetail(session).primary_action, "queue");
+    assert.equal(adapter.readDetail(session).can_queue, true);
 
     f.append(userStep(4, "latest"), planner(5, "Finished on Desktop"));
     assert.equal((await adapter.waitForRun(session, receipt.NativeMessageID)).Status, "completed");
@@ -284,6 +289,117 @@ if (require.main === module) {
       assert.equal((await adapter.waitForRun(session, fallback.NativeMessageID)).Status, "completed");
     }
     assert.equal(f.audit().filter((item) => item.method === "session/prompt").length, 2);
+  });
+
+  test("new conversations prefer Sidecar when cwd matches its workspace and fall back to ACP for other workspaces", { timeout: timeoutMs }, async (t) => {
+    const f = fixture(t);
+    const calls = [];
+    const sidecarBridge = {
+      async probe() {
+        return { available: true, projectId: "p1", workspaceCwd: f.dir, senderId: "prism-antigravity-bridge/bridge", pid: 1 };
+      },
+      async newConversation({ text, title }) {
+        calls.push({ text, title });
+        return { delivered: true, sessionId: "sidecar-created" };
+      },
+    };
+    const adapter = startAdapter(f, { sidecarBridge, pollIntervalMs: 20 });
+    const fast = await adapter.startSessionWithMessage({
+      Cwd: f.dir,
+      Message: { PrismMessageID: "new-fast", Text: "hello fast" },
+    });
+    assert.equal(fast.Session.NativeSessionID, "sidecar-created");
+    assert.equal(fast.Receipt.Detail, "submitted via Antigravity Sidecar (agentapi)");
+    assert.deepEqual(calls, [{ text: "hello fast", title: "Prism" }]);
+    assert.deepEqual(f.audit(), []);
+
+    const otherDir = path.join(f.dir, "other-project");
+    fs.mkdirSync(otherDir, { recursive: true });
+    const acpCreated = await adapter.startSessionWithMessage({
+      Cwd: otherDir,
+      Message: { PrismMessageID: "new-acp", Text: "hello other" },
+    });
+    assert.equal(acpCreated.Receipt.Detail, "submitted to Antigravity ACP");
+    assert.equal(f.audit().filter((item) => item.method === "session/new").length, 1);
+  });
+
+  test("listSessions skips stale cold transcripts and caches repeated reads by file stat", async (t) => {
+    const f = fixture(t);
+    const oldTime = new Date(Date.now() - 60 * 60 * 1000);
+    const transcriptPath = path.join(f.env.PRISM_ANTIGRAVITY_GEMINI_DIR, "antigravity", "brain", "desktop", ".system_generated", "logs", "transcript.jsonl");
+    fs.utimesSync(transcriptPath, oldTime, oldTime);
+
+    const adapter = startAdapter(f, { sidecarBridge: null });
+    const listedCold = await adapter.listSessions();
+    assert.equal(listedCold[0].Active, false);
+
+    // Touching the file with a fresh mtime makes it active and caches the parsed state.
+    const now = new Date();
+    fs.utimesSync(transcriptPath, now, now);
+    const listedHot = await adapter.listSessions();
+    assert.equal(listedHot[0].Active, true);
+  });
+
+  test("soft queue holds follow-ups while running, cancels via controlSession, and auto-dispatches after turn completion", { timeout: timeoutMs }, async (t) => {
+    const f = fixture(t);
+    const sent = [];
+    const sidecarBridge = {
+      async sendMessage({ sessionId, text }) {
+        sent.push({ sessionId, text });
+        return { delivered: true };
+      },
+    };
+    const adapter = startAdapter(f, { sidecarBridge, pollIntervalMs: 20 });
+    const session = { NativeSessionID: "desktop" };
+
+    // Initial fixture turn is RUNNING on desktop (non-interruptible).
+    await assert.rejects(adapter.interrupt(session, "turn-2"), /not_interruptible/);
+    const detailBefore = adapter.readDetail(session);
+    assert.equal(detailBefore.run.status, "running");
+    assert.equal(detailBefore.run.interruptible, false);
+    assert.equal(detailBefore.run.can_queue, true);
+    assert.equal(detailBefore.primary_action, "queue");
+    assert.equal(detailBefore.queue, null);
+
+    // Queue two follow-up messages while desktop is running.
+    const q1 = await adapter.send(session, { PrismMessageID: "q-msg-1", Text: "first queued" });
+    const q2 = await adapter.send(session, { PrismMessageID: "q-msg-2", Text: "second queued" });
+    assert.equal(q1.Detail, "queued in Antigravity plugin");
+    assert.equal(q2.Detail, "queued in Antigravity plugin");
+    assert.deepEqual(sent, []);
+
+    const detailQueued = adapter.readDetail(session);
+    assert.equal(detailQueued.queue.items.length, 2);
+    assert.deepEqual(detailQueued.queue.items.map((item) => item.content), ["first queued", "second queued"]);
+    assert.deepEqual(detailQueued.queue.items[0].actions, [{ id: "queue.item.cancel", label: "取消排队", available: true }]);
+
+    // Cancel the first queued item before the turn ends.
+    const cancelled = await adapter.controlSession({
+      session,
+      action: "queue.item.cancel",
+      target: { queue_item_id: q1.NativeMessageID },
+    });
+    assert.equal(cancelled.ok, true);
+    assert.equal(cancelled.details_confirmed, true);
+    assert.deepEqual(cancelled.details.queue.items.map((item) => item.content), ["second queued"]);
+    assert.equal((await adapter.waitForRun(session, q1.NativeMessageID)).Status, "cancelled");
+    assert.equal(adapter.verifyVisibility(session, "q-msg-1").Visible, false);
+    await assert.rejects(adapter.controlSession({
+      session,
+      action: "queue.item.cancel",
+      target: { queue_item_id: q1.NativeMessageID },
+    }), /control_target_stale/);
+
+    // Complete the running desktop turn -> second queued item auto-dispatches via Sidecar.
+    const waitSecond = adapter.waitForRun(session, q2.NativeMessageID);
+    f.append(planner(3, "Desktop turn done"));
+    for (let i = 0; i < 40 && sent.length === 0; i += 1) await delay(25);
+    assert.deepEqual(sent, [{ sessionId: "desktop", text: "second queued" }]);
+    assert.equal(adapter.readDetail(session).queue, null);
+
+    // Finish the dispatched turn on desktop.
+    f.append(userStep(4, "second queued"), planner(5, "Handled second queued"));
+    assert.equal((await waitSecond).Status, "completed");
   });
 
   test("attachments are rejected before allocating a session or attempting either transport", async (t) => {

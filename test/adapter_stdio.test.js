@@ -100,7 +100,7 @@ test("v4 probe, discovery, attach, draft controls and persistent first-message i
     available: true, visibility_surface: "antigravity-acp", unavailable_reason: "",
   });
   assert.equal(capability.can_open_draft, true);
-  assert.equal(capability.can_control_session, false);
+  assert.equal(capability.can_control_session, true);
   assert.equal(capability.can_plugin_wide_watch, true);
   const discovery = await one.rpc("discover");
   assert.ok(discovery.process_id > 0);
@@ -377,8 +377,11 @@ test("plugin-wide stdio watch publishes only main sessions with native targets",
   assert.deepEqual(first.payload.native_session, native);
   assert.equal(first.status, "running");
   assert.equal(Object.hasOwn(first.payload.detail_snapshot, "conversation_id"), false);
-  assert.equal(first.payload.detail_snapshot.primary_action, "send");
+  assert.equal(first.payload.detail_snapshot.primary_action, "queue");
+  assert.equal(first.payload.detail_snapshot.can_queue, true);
+  assert.equal(first.payload.detail_snapshot.run.can_queue, true);
   assert.equal(first.payload.detail_snapshot.run.interruptible, false);
+  assert.equal(first.payload.detail_snapshot.queue, null);
   assert.equal((await rpc("readDetail", { session: desktop })).run.status, "running");
 
   f.addDesktopSession({ sessionId: "sidechat", title: "Side chat", trajectory_type: 22 });
@@ -410,6 +413,7 @@ test("plugin-wide stdio watch publishes only main sessions with native targets",
 
 test("stdio rejects attachments and sends through ACP when the Sidecar is offline", { timeout: timeoutMs }, async (t) => {
   const f = fixture(t);
+  f.append(planner(3, "Finished"));
   f.env.PRISM_ANTIGRAVITY_SIDECAR_SOCKET = path.join(f.dir, "offline.sock");
   f.env.PRISM_ANTIGRAVITY_SIDECAR_TOKEN_FILE = path.join(f.dir, "offline.token");
   const bridge = startBridge(f);
@@ -427,6 +431,7 @@ test("stdio rejects attachments and sends through ACP when the Sidecar is offlin
 
 test("stdio send routes through the Sidecar Unix socket and falls back on project mismatch", { timeout: timeoutMs }, async (t) => {
   const f = fixture(t);
+  f.append(planner(3, "Finished"));
   const absoluteSocket = path.join(f.dir, "s");
   const relativeSocket = path.relative(root, absoluteSocket);
   const socketPath = relativeSocket.length < absoluteSocket.length ? relativeSocket : absoluteSocket;
@@ -560,4 +565,30 @@ test("stdio history pages, desktop replacements, cancellation and ACP replay", a
   await history("replay", (e) => e.type === "end");
   await bridge.close();
   assert.deepEqual(f.audit().filter((e) => e.method === "session/load").map((e) => e.sid), ["other"]);
+});
+
+test("stdio controlSession cancels a queued follow-up and confirms cleared detail.queue", { timeout: timeoutMs }, async (t) => {
+  const f = fixture(t);
+  const bridge = startBridge(f);
+  const { rpc } = bridge;
+
+  const queued = await rpc("send", { session: desktop, message: message("stdio-q-1", "queued over stdio") });
+  assert.equal(queued.accepted && queued.visible, true);
+  assert.equal(queued.detail, "queued in Antigravity plugin");
+
+  const detailBefore = await rpc("readDetail", { session: desktop });
+  assert.equal(detailBefore.queue.items.length, 1);
+  assert.equal(detailBefore.queue.items[0].id, queued.native_message_id);
+  assert.equal(detailBefore.queue.items[0].content, "queued over stdio");
+
+  const controlled = await rpc("controlSession", {
+    session: desktop,
+    action: "queue.item.cancel",
+    target: { queue_item_id: queued.native_message_id },
+  });
+  assert.equal(controlled.ok, true);
+  assert.equal(controlled.details_confirmed, true);
+  assert.equal(controlled.details.queue, null);
+  assert.equal((await rpc("waitForRun", { session: desktop, run_id: queued.native_message_id })).status, "cancelled");
+  await bridge.close();
 });

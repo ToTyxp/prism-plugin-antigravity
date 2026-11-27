@@ -36,5 +36,5 @@ capabilities:
   can_plugin_wide_watch: true
   can_wait_run: true
   can_read_status: true
-  can_control_session: false
+  can_control_session: true
   can_open_managed_terminal: false
