@@ -402,6 +402,48 @@ if (require.main === module) {
     assert.equal((await waitSecond).Status, "completed");
   });
 
+  test("Sidecar SYSTEM_MESSAGE rows stay running before planner reply arrives and complete cleanly with conversation.select", { timeout: timeoutMs }, async (t) => {
+    const f = fixture(t);
+    f.append(planner(3, "Initial turn done"));
+    let sameSecondIso = "";
+    const sidecarBridge = {
+      async sendMessage({ text }) {
+        sameSecondIso = new Date(Math.floor(Date.now() / 1000) * 1000).toISOString();
+        // Only the user SYSTEM_MESSAGE lands first; planner reply arrives asynchronously later.
+        f.append({
+          type: "SYSTEM_MESSAGE",
+          source: "SYSTEM",
+          status: "DONE",
+          step_index: 4,
+          created_at: sameSecondIso,
+          content: `The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n<SYSTEM_MESSAGE>\n[Message] timestamp=${sameSecondIso} sender=system content=[Prism] ${text}\n</SYSTEM_MESSAGE>`,
+        });
+        return { delivered: true };
+      },
+    };
+    const adapter = startAdapter(f, { sidecarBridge, pollIntervalMs: 20 });
+    const session = { NativeSessionID: "desktop" };
+
+    const selected = await adapter.controlSession({ session, action: "conversation.select" });
+    assert.equal(selected.ok, true);
+    assert.equal(selected.details_confirmed, true);
+
+    const receipt = await adapter.send(session, { PrismMessageID: "sidecar-sys", Text: "我在眼镜端发信进行测试。" });
+    assert.equal(receipt.Detail, "submitted via Antigravity Sidecar (agentapi)");
+    // Before planner reply arrives, status must remain running (never prematurely idle).
+    assert.equal(adapter.readStatus(session).status, "running");
+    const waiting = adapter.waitForRun(session, receipt.NativeMessageID);
+    assert.equal(await Promise.race([waiting.then(() => "done"), delay(40, "still-running")]), "still-running");
+
+    // Once planner reply lands on disk, run completes and detail preview updates to the reply.
+    f.append({ ...planner(5, "收到来自 Prism 眼镜端的发信测试"), created_at: sameSecondIso });
+    assert.equal((await waiting).Status, "completed");
+    assert.equal(adapter.readStatus(session).status, "completed");
+    assert.equal(adapter.readDetail(session).run.preview, "收到来自 Prism 眼镜端的发信测试");
+    assert.equal(adapter.readDetail(session).primary_action, "send");
+    assert.match(adapter.verifyVisibility(session, "我在眼镜端发信进行测试。").Evidence, /step_index=4/);
+  });
+
   test("attachments are rejected before allocating a session or attempting either transport", async (t) => {
     const f = fixture(t);
     const sidecarBridge = { sendMessage: t.mock.fn() };

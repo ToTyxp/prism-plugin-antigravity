@@ -465,6 +465,9 @@ function createAntigravityAdapter(options = {}) {
     const run = runs && Array.from(runs.values()).at(-1);
     const transcript = latestTranscriptState(sid);
     if (!run) return transcript;
+    if (transcript && run.transport === "sidecar" && run.completedAt) {
+      return transcript;
+    }
     if (transcript && transcript.anchorId !== run.transcriptAnchor &&
         (timestamp(transcript.startedAt) > timestamp(run.startedAt) ||
           (!timestamp(transcript.startedAt) && run.completedAt && run.transport === "acp"))) {
@@ -591,9 +594,16 @@ function createAntigravityAdapter(options = {}) {
 
   function transcriptRows(parsed, marker) {
     return parsed.steps.filter((step) => {
-      if (step.type === "SYSTEM_MESSAGE" || (step.type !== "USER_INPUT" && step.source !== "USER_EXPLICIT")) return false;
-      const text = historyMapper.stripUserRequestEnvelope(contentText(step.content ?? step.text ?? step.input));
-      return text.includes(marker);
+      let text = "";
+      if (step.type === "SYSTEM_MESSAGE") {
+        text = typeof historyMapper.extractSidecarUserMessage === "function"
+          ? historyMapper.extractSidecarUserMessage(step) : "";
+      } else if (step.type === "USER_INPUT" || step.source === "USER_EXPLICIT") {
+        text = historyMapper.stripUserRequestEnvelope(contentText(step.content ?? step.text ?? step.input));
+      } else {
+        return false;
+      }
+      return Boolean(text) && text.includes(marker);
     });
   }
 
@@ -606,19 +616,28 @@ function createAntigravityAdapter(options = {}) {
     };
   }
 
+  function anchorMatchesStep(anchorId, stepIndex) {
+    if (!anchorId) return true;
+    const base = "turn-" + stepIndex;
+    return anchorId === base || anchorId.startsWith(base + "-");
+  }
+
   function transcriptEvidence(sid, marker, check, anchorId) {
     const path = config.transcriptPath(sid);
     const options = { fullPath: config.transcriptFullPath(sid), sinceMs: check?.sinceMs };
     const found = checkTranscriptVisibility(path, marker, options).evidence;
     if (!check) return found;
 
-    // Older mappers ignore sinceMs. Undated legacy rows need a pre-submit
-    // baseline to distinguish a repeated prompt from a newly appended one.
+    // Antigravity writes whole-second created_at timestamps; floor sinceMs to
+    // whole seconds and exclude pre-submit matches so same-second writes match
+    // without falsely matching older repeated prompts.
+    const earliest = Math.floor(check.sinceMs / 1000) * 1000;
     const parsed = parseTranscriptFile(path, options);
-    const match = transcriptRows(parsed, marker).find((step) => {
-      if (anchorId && "turn-" + step.step_index !== anchorId) return false;
+    const match = transcriptRows(parsed, marker).findLast((step) => {
+      if (!anchorMatchesStep(anchorId, step.step_index)) return false;
+      if (check.previousMatches.includes(String(step.step_index))) return false;
       const time = timestamp(step.started_at ?? step.timestamp ?? step.created_at);
-      return time ? time >= check.sinceMs : !check.previousMatches.includes(String(step.step_index));
+      return !time || time >= earliest;
     });
     if (!match) return "";
     const evidence = path + " step_index=" + match.step_index;
@@ -724,15 +743,31 @@ function createAntigravityAdapter(options = {}) {
     run.stop = () => finish("error", "tracking_ended");
     rememberRun(sessionRunRecords(sid), run);
 
+    function isTerminalTranscriptStatus(status) {
+      return status === "completed" || status === "error" || status === "failed" || status === "cancelled";
+    }
+
     function observe() {
       const state = latestTranscriptState(sid);
-      if (!state || !transcriptEvidence(sid, marker, transcriptCheck, state.anchorId)) return;
-      run.transcriptAnchor = state.anchorId;
-      run.preview = state.preview;
-      run.steps = state.steps;
-      run.updatedAt = timestamp(state.updatedAt) ? state.updatedAt : run.updatedAt;
-      if (!isRunning(state.status)) finish(state.status, "");
-      publishState(sid);
+      if (!state) return;
+      if (transcriptEvidence(sid, marker, transcriptCheck, state.anchorId)) {
+        run.transcriptAnchor = state.anchorId;
+        run.preview = state.preview;
+        run.steps = state.steps;
+        run.updatedAt = timestamp(state.updatedAt) ? state.updatedAt : run.updatedAt;
+        // When only the user row has flushed (no planner/progress row yet),
+        // deriveLatestTurnState reports "idle". Keep tracking as running until
+        // an actual terminal reply arrives.
+        if (isTerminalTranscriptStatus(state.status)) finish(state.status, "");
+        publishState(sid);
+        return;
+      }
+      if (state.anchorId !== transcriptCheck.anchorId && transcriptEvidence(sid, marker, transcriptCheck)) {
+        // Our Sidecar turn already landed and a newer turn has superseded it.
+        run.updatedAt = timestamp(state.startedAt) ? state.startedAt : run.updatedAt;
+        finish("completed", "");
+        publishState(sid);
+      }
     }
     observe();
     return run;
@@ -1287,6 +1322,17 @@ function createAntigravityAdapter(options = {}) {
     const action = trimmed(req?.action ?? req?.Action).toLowerCase();
     const target = req?.target ?? req?.Target ?? {};
     if (!action) throw new Error("invalid_parameter: control action is required");
+
+    if (action === "conversation.select") {
+      return {
+        ok: true,
+        action,
+        thread_id: sid,
+        message: "selected",
+        details: readDetail(session),
+        details_confirmed: true,
+      };
+    }
 
     if (action === "queue.item.cancel" || action === "queue.item.delete") {
       const queueItemId = trimmed(target?.queue_item_id ?? target?.id);

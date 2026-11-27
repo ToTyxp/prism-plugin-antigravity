@@ -1061,3 +1061,16 @@ test("sender=system agentapi sidecar messages with [Prism] prefix promote to cle
   assert.equal(turns[0].messages[0].Content, "眼镜热刷测试");
   assert.equal(turns[0].messages.at(-1).Content, "OK4");
 });
+
+test("same-second user and assistant messages keep assistant CreatedAt strictly after user CreatedAt", () => {
+  const ts = "2026-11-27T11:55:00Z";
+  const turns = buildTurnsFromSteps([
+    sidecar(8, "[Prism] 云通讯测试", "system", ts),
+    planner(9, "收到测试回复", "DONE", ts),
+  ], { sessionId: "s" });
+  assert.equal(turns.length, 1);
+  const [userMsg, , assistantMsg] = turns[0].messages;
+  assert.equal(userMsg.CreatedAt, "2026-11-27T11:55:00.000Z");
+  assert.equal(assistantMsg.CreatedAt, "2026-11-27T11:55:00.001Z");
+  assert.ok(Date.parse(assistantMsg.CreatedAt) > Date.parse(userMsg.CreatedAt));
+});

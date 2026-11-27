@@ -364,10 +364,19 @@ function projectTurn({ native, anchor, prompt, replies }, isLatestTurn, { sessio
   const error = run?.error ?? failure?.error ?? anchor.error;
   const answer = final?.Detail || (failed && textContent(error?.message ?? error).trim())
     || (!running && runStatus === "COMPLETED" && preview.trim() && preview);
-  if (!running && answer) messages.push({
-    ID: turn_id + ":assistant", Role: "assistant", Type: "text", Content: answer,
-    Status: status, CreatedAt: final?.CreatedAt ?? updatedAt, UpdatedAt: updatedAt,
-  });
+  if (!running && answer) {
+    let answerCreatedAt = final?.CreatedAt ?? updatedAt;
+    const startedMs = Date.parse(startedAt);
+    const answerMs = Date.parse(answerCreatedAt);
+    if (Number.isFinite(startedMs) && Number.isFinite(answerMs) && answerMs <= startedMs) {
+      answerCreatedAt = new Date(startedMs + 1).toISOString();
+    }
+    const answerUpdatedAt = Date.parse(updatedAt) >= Date.parse(answerCreatedAt) ? updatedAt : answerCreatedAt;
+    messages.push({
+      ID: turn_id + ":assistant", Role: "assistant", Type: "text", Content: answer,
+      Status: status, CreatedAt: answerCreatedAt, UpdatedAt: answerUpdatedAt,
+    });
+  }
   return turn;
 }
 
